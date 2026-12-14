@@ -88,7 +88,6 @@ DEFAULT_CONFIG = {
     "strict_joined_gate": True,
     "post_join_delay_sec": 15,
     "joined_wait_timeout_sec": 180,
-    "noka_auth_wait_sec": 4,
     "crash_cooldown_sec": 18,
     "auto_clear_cache_on_crash": True,
     "auto_block": False,
@@ -218,13 +217,7 @@ def _write_cached_lua(fname, content):
 
 
 def fetch_lua_scripts_from_github(cfg=None, force_download=False):
-    """
-    Downloads sonng_tabname.lua, sonng_headless_ram.lua, and sonng_console_bridge.lua
-    directly from GitHub raw URLs. Uses local disk/memory cache when within TTL or
-    if download fails while a cached copy exists.
-    Returns (scripts_dict, errors_list).
-    """
-    base_url = _normalize_github_raw_base((cfg or {}).get("github_lua_base_url", GITHUB_LUA_BASE_DEFAULT))
+    base_url = GITHUB_LUA_BASE_DEFAULT
     ttl = max(5.0, float((cfg or {}).get("github_lua_cache_sec", 300)))
     result = {}
     errors = []
@@ -332,36 +325,33 @@ def build_effective_launch_uri(base_uri, place_id, low_pop=False, cache_sec=20.0
 
 
 # ==============================================================================
-# ULTRA-LIGHTWEIGHT SYSTEM MONITOR (/proc DIRECT READ -> ~0.13% CPU)
+# SYSTEM MONITOR (/proc DIRECT READ -> SYSTEM-WIDE CPU & RAM %)
 # ==============================================================================
 class SystemMonitor:
     def __init__(self):
-        self._prev_proc_ticks = None
+        self._prev_idle_ticks = None
         self._prev_sys_ticks = None
-        self._ncpu = max(1, os.cpu_count() or 1)
-        self._last_cpu = 0.13
-        self._last_ram = 1.2
-        self.sys_ram_pct = 50.0
+        self._last_cpu = 0.0
+        self._last_ram = 0.0
+        self.sys_ram_pct = 0.0
 
     def get_cpu_ram(self):
         try:
-            with open("/proc/self/stat", "r") as f:
-                s_line = f.read()
-            after_comm = s_line.rsplit(")", 1)[1].split()
-            proc_ticks = float(after_comm[11]) + float(after_comm[12])
-
             with open("/proc/stat", "r") as f:
                 c_line = f.readline()
             if c_line.startswith("cpu "):
-                sys_ticks = sum(float(x) for x in c_line.split()[1:8])
-                if self._prev_proc_ticks is not None and self._prev_sys_ticks is not None:
-                    d_proc = proc_ticks - self._prev_proc_ticks
+                parts = [float(x) for x in c_line.split()[1:8]]
+                # parts: user, nice, system, idle, iowait, irq, softirq
+                idle_all = parts[3] + parts[4]
+                non_idle = parts[0] + parts[1] + parts[2] + parts[5] + parts[6]
+                sys_ticks = idle_all + non_idle
+                if self._prev_idle_ticks is not None and self._prev_sys_ticks is not None:
                     d_sys = sys_ticks - self._prev_sys_ticks
+                    d_idle = idle_all - self._prev_idle_ticks
                     if d_sys > 0:
-                        per_core = d_sys / float(self._ncpu)
-                        usage = max(0.01, min(100.0, (d_proc / max(1.0, per_core)) * 100.0))
+                        usage = max(0.0, min(100.0, ((d_sys - d_idle) / d_sys) * 100.0))
                         self._last_cpu = round(usage, 2)
-                self._prev_proc_ticks = proc_ticks
+                self._prev_idle_ticks = idle_all
                 self._prev_sys_ticks = sys_ticks
         except Exception:
             pass
@@ -369,25 +359,29 @@ class SystemMonitor:
         try:
             mem_total = 0.0
             mem_avail = 0.0
+            mem_free = 0.0
+            buffers = 0.0
+            cached = 0.0
             with open("/proc/meminfo", "r") as f:
                 for line in f:
                     if line.startswith("MemTotal:"):
                         mem_total = float(line.split()[1])
                     elif line.startswith("MemAvailable:"):
                         mem_avail = float(line.split()[1])
-                    if mem_total > 0 and mem_avail > 0:
-                        break
-            vm_rss = 0.0
-            with open("/proc/self/status", "r") as f:
-                for line in f:
-                    if line.startswith("VmRSS:"):
-                        vm_rss = float(line.split()[1])
-                        break
+                    elif line.startswith("MemFree:"):
+                        mem_free = float(line.split()[1])
+                    elif line.startswith("Buffers:"):
+                        buffers = float(line.split()[1])
+                    elif line.startswith("Cached:"):
+                        cached = float(line.split()[1])
             if mem_total > 0:
-                if vm_rss > 0:
-                    self._last_ram = round(max(0.1, min(100.0, (vm_rss / mem_total) * 100.0)), 1)
                 if mem_avail > 0:
-                    self.sys_ram_pct = round(max(1.0, min(100.0, ((mem_total - mem_avail) / mem_total) * 100.0)), 1)
+                    used_kb = max(0.0, mem_total - mem_avail)
+                else:
+                    used_kb = max(0.0, mem_total - mem_free - buffers - cached)
+                ram_pct = round(max(0.0, min(100.0, (used_kb / mem_total) * 100.0)), 1)
+                self.sys_ram_pct = ram_pct
+                self._last_ram = ram_pct
         except Exception:
             pass
 
@@ -616,7 +610,7 @@ STORAGE_ROOTS = [
 ]
 
 EXECUTOR_NAMES = [
-    "Delta", "delta", "Noka", "noka", "NokaDelta", "Noka Delta", "NokaPremium",
+    "Delta", "delta",
     "Codex", "codex", "Fluxus", "fluxus",
     "Arceus X", "ArceusX", "Hydrogen", "Krnl", "VegaX", "Ronix", "Cryptic",
 ]
@@ -651,8 +645,6 @@ def _discover_autoexecute_dirs(known_pkgs=None):
         for pat in (
             f"{sroot}/*Delta*/Autoexecute",
             f"{sroot}/*delta*/autoexec",
-            f"{sroot}/*Noka*/Autoexecute",
-            f"{sroot}/*noka*/autoexec",
             f"{sroot}/*Codex*/Autoexecute",
             f"{sroot}/*Fluxus*/Autoexecute",
             f"{sroot}/*Arceus*/Autoexecute",
@@ -672,22 +664,19 @@ def _discover_autoexecute_dirs(known_pkgs=None):
                 f"{ddir}/files/*/Autoexecute",
                 f"{ddir}/files/*/autoexec",
                 f"{ddir}/files/Delta/Autoexecute",
-                f"{ddir}/files/Noka/Autoexecute",
                 f"{ddir}/app_delta/Autoexecute",
             ):
                 for hit in glob.glob(pat):
                     _add(hit)
-            for ex_sub in ("Delta", "Noka"):
-                if os.path.isdir(f"{ddir}/files/{ex_sub}"):
-                    _add(f"{ddir}/files/{ex_sub}/Autoexecute")
+            if os.path.isdir(f"{ddir}/files/Delta"):
+                _add(f"{ddir}/files/Delta/Autoexecute")
             for sroot in STORAGE_ROOTS:
                 ext_pkg = f"{sroot}/Android/data/{p}/files"
                 if os.path.isdir(ext_pkg):
                     for hit in glob.glob(f"{ext_pkg}/*/Autoexecute") + glob.glob(f"{ext_pkg}/*/autoexec"):
                         _add(hit)
-                    for ex_sub in ("Delta", "Noka"):
-                        if os.path.isdir(f"{ext_pkg}/{ex_sub}"):
-                            _add(f"{ext_pkg}/{ex_sub}/Autoexecute")
+                    if os.path.isdir(f"{ext_pkg}/Delta"):
+                        _add(f"{ext_pkg}/Delta/Autoexecute")
 
     return found
 
@@ -1460,7 +1449,7 @@ class LaunchCoordinator:
         return None
 
 
-def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, noka_auth_wait=4.0):
+def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False):
     ensure_system_path()
     if not is_package_actually_installed(pkg):
         return False
@@ -1488,8 +1477,13 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, n
         "-f", "0x20000000",
     ]
 
+    rc, out, err = run_cmd(deeplink_cmd, timeout=10)
+    combined = (out + " " + err).lower()
+    if rc == 0 and "error:" not in combined and "unable to resolve" not in combined:
+        if _wait_for_pkg_pid(pkg, timeout_sec=8.0):
+            return True
+
     comp = _resolve_launcher_component(pkg, user_id)
-    launched_main = False
     if comp:
         rc_m, out_m, err_m = run_cmd(
             [
@@ -1501,30 +1495,15 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, n
         )
         comb_m = (out_m + " " + err_m).lower()
         if rc_m == 0 and "error:" not in comb_m and "does not exist" not in comb_m:
-            launched_main = _wait_for_pkg_pid(pkg, timeout_sec=8.0)
+            if _wait_for_pkg_pid(pkg, timeout_sec=8.0):
+                run_cmd(deeplink_cmd, timeout=10)
+                return True
 
-    if not launched_main and get_pkg_pid_starttime(pkg)[0] is None:
+    if get_pkg_pid_starttime(pkg)[0] is None:
         monkey_bin = "/system/bin/monkey" if os.path.exists("/system/bin/monkey") else "monkey"
         run_cmd([monkey_bin, "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8)
-        launched_main = _wait_for_pkg_pid(pkg, timeout_sec=6.0)
-
-    if launched_main or get_pkg_pid_starttime(pkg)[0] is not None:
-        time.sleep(max(1.5, float(noka_auth_wait)))
-        run_cmd(deeplink_cmd, timeout=10)
-        return True
-
-    cmd1 = [
-        am_bin, "start",
-        "--user", user_id,
-        "-p", pkg,
-        "-a", "android.intent.action.VIEW",
-        "-d", launch_uri,
-        "-f", "0x10000000",
-    ]
-    rc, out, err = run_cmd(cmd1, timeout=10)
-    combined = (out + " " + err).lower()
-    if rc == 0 and "error:" not in combined and "unable to resolve" not in combined:
-        if _wait_for_pkg_pid(pkg, timeout_sec=8.0):
+        if _wait_for_pkg_pid(pkg, timeout_sec=6.0):
+            run_cmd(deeplink_cmd, timeout=10)
             return True
 
     return get_pkg_pid_starttime(pkg)[0] is not None
@@ -1687,8 +1666,6 @@ def print_header(cfg, cpu_pct=None, ram_pct=None):
     print(f"{C_GREEN}Auto block: {C_YELLOW if cfg.get('auto_block') else C_RED}{'Enable' if cfg.get('auto_block') else 'Disable'}{C_RESET}")
     low_pop_on = bool(cfg.get("low_pop_server", False))
     print(f"{C_GREEN}Low-Pop Server: {C_YELLOW if low_pop_on else C_RED}{'Enable' if low_pop_on else 'Disable'}{C_RESET}")
-    gh_url = _normalize_github_raw_base(cfg.get("github_lua_base_url", GITHUB_LUA_BASE_DEFAULT))
-    print(f"{C_GREEN}GitHub Lua URL: {C_CYAN}{gh_url}{C_RESET}")
     dev_model, dev_aid = get_device_hw_info()
     hw_line = f"Device HWID: {dev_model} | ID: {dev_aid}"
     if len(hw_line) > cols - 1:
@@ -1882,9 +1859,9 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
         f"[Gate] Joined Gate: {'ON' if strict_joined_gate else 'OFF'} | Delay: {int(post_join_delay_sec)}s | LowPop: {'ON' if low_pop_enabled else 'OFF'}.",
     ]
     if cfg.get("auto_deploy_lua", True):
-        logs.append(f"[GitHub Lua] Synced {rep_init + ok_init} file(s) -> {dirs_ok} Autoexecute dir(s).")
+        logs.append(f"[Lua] Synced {rep_init + ok_init} file(s) -> {dirs_ok} Autoexecute dir(s).")
         for err_m in dl_errs[:3]:
-            logs.append(f"[GitHub Warn] {err_m}")
+            logs.append(f"[Lua Warn] {err_m}")
     if removed_init:
         logs.append(f"[Sync] Removed uninstalled package(s): {', '.join(removed_init)}")
     if added_init:
@@ -2162,7 +2139,6 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                     eff_uri,
                                     bypass=bypass,
                                     change_face_id=cfg.get("change_acc_face_id", False),
-                                    noka_auth_wait=float(cfg.get("noka_auth_wait_sec", 4)),
                                 )
                                 now_after = time.time()
                                 _post_pid, _post_start = get_pkg_pid_starttime(p)
@@ -2365,7 +2341,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
             with log_lock:
                 recent_logs = list(logs[-10:])
             for line in recent_logs:
-                color = C_YELLOW if ("did not load" in line or "captcha" in line or "[Warn]" in line or "Timeout" in line or "GitHub Warn" in line) else C_CYAN
+                color = C_YELLOW if ("did not load" in line or "captcha" in line or "[Warn]" in line or "Timeout" in line or "Lua Warn" in line) else C_CYAN
                 print(f"{color}{line}{C_RESET}")
 
             for _ in range(loop_sleep * 2):
@@ -2506,7 +2482,7 @@ def option_open_all_tabs(cfg, pkg_map):
 
     if cfg.get("auto_deploy_lua", True):
         d_cnt, rep, ok, errs = verify_and_repair_autoexecute(pkgs, force_rewrite=True, cfg=cfg, force_download=True)
-        print(f"{C_CYAN}[GitHub Lua] Synced {rep + ok} file(s) into {d_cnt} Autoexecute folder(s).{C_RESET}")
+        print(f"{C_CYAN}[Lua] Synced {rep + ok} file(s) into {d_cnt} Autoexecute folder(s).{C_RESET}")
         for e in errs:
             print(f"{C_YELLOW}  [!] {e}{C_RESET}")
 
@@ -2528,7 +2504,6 @@ def option_open_all_tabs(cfg, pkg_map):
             uri,
             bypass=False,
             change_face_id=cfg.get("change_acc_face_id", False),
-            noka_auth_wait=float(cfg.get("noka_auth_wait_sec", 4)),
         )
         if not ok:
             print(f"  {C_RED}[!] {p} failed to open - skipping without delay.{C_RESET}")
@@ -2782,8 +2757,6 @@ def option_configuration(cfg, pkg_map):
         print(f"\n{C_YELLOW}⚙ Configuration{C_RESET}")
         items = [
             ("default_place_id", "Default Place ID (Pet Sim 99)", str),
-            ("github_lua_base_url", "GitHub Raw base URL for Lua autoexec", str),
-            ("github_lua_cache_sec", "GitHub Lua cache TTL (sec)", int),
             ("low_pop_server", "Low-pop public server finder (sortOrder=Asc)", bool),
             ("low_pop_cache_sec", "Low-pop server scan cache TTL (sec)", int),
             ("strict_joined_gate", "Require prev tab Joined before next tab", bool),
@@ -2792,7 +2765,6 @@ def option_configuration(cfg, pkg_map):
             ("check_ui_time", "Check UI time (sec)", int),
             ("boot_grace_sec", "Boot grace time before freeze check (sec)", int),
             ("boot_settle_sec", "10-Tab boot settle wait per tab (sec)", int),
-            ("noka_auth_wait_sec", "Noka HWID auth wait before deep-link (sec)", int),
             ("crash_cooldown_sec", "Post-crash cooldown (sec)", int),
             ("auto_clear_cache_on_crash", "Clear shader/WebView cache on crash", bool),
             ("stagger_delay_sec", "Stagger delay between tabs (sec)", int),
@@ -2863,8 +2835,7 @@ def main():
         time.sleep(0.6)
 
     cfg = load_json(CONFIG_PATH, DEFAULT_CONFIG)
-    if not cfg.get("github_lua_base_url"):
-        cfg["github_lua_base_url"] = GITHUB_LUA_BASE_DEFAULT
+    cfg["github_lua_base_url"] = GITHUB_LUA_BASE_DEFAULT
     atomic_write_json(CONFIG_PATH, cfg)
     pkg_map = load_json(PACKAGES_PATH, {})
 
