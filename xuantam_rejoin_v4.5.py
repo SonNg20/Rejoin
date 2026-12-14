@@ -2,17 +2,23 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  XUANTAM REJOIN v4.6 - Ultra-Lightweight Multi-Account Roblox Auto-Rejoin
+  XUANTAM REJOIN v4.9 - Ultra-Lightweight Multi-Account Roblox Auto-Rejoin
   Platform   : Android / Redfinger Cloud Phone (Termux + Root)
   Default    : Pet Simulator 99 (Place ID: 8737899170)
   Telemetry  : 100% Local File Bridge Only (Zero External Server Uploads)
   Fixes v4.6 (Strict Joined-Before-Next Gate):
     - 1 tab PHAI duoc xac nhan 'Joined' (heartbeat phien moi + world_ready/loaded
       + khong error prompt) thi tab tiep theo moi duoc phep mo.
-    - Khong mo tab tiep theo khi van con tab truoc do dang Initializing /
-      Loading world / Waiting turn / dang verify crash.
-    - Co timeout chong ket tab (joined_wait_timeout_sec, mac dinh 180s) de khong
-      lam dung ca hang doi neu 1 acc bi treo load.
+  Fixes v4.7 (Per-Tab Enable/Disable Config):
+    - Them config bat/tat tung tab ('enabled': True/False trong packages.json)
+      ngay trong muc 13 (Configuration -> Toggle individual tabs).
+  Fixes v4.8 (Post-Joined Delay Before Next Tab):
+    - Sau khi tab truoc len 'Joined', doi them `post_join_delay_sec` giay
+      (mac dinh 15s, chinh duoc trong muc 13) moi mo tab ke tiep.
+  Fixes v4.9 (Low-Population Server Finder via Public Servers API):
+    - Truy van /v1/games/{placeId}/servers/Public?sortOrder=Asc de chon server
+      con cho (playing < maxPlayers) va it nguoi nhat, chen gameInstanceId
+      vao deep-link (tu dong fallback ve placeId neu API loi/khong co slot).
 ================================================================================
 """
 
@@ -69,6 +75,8 @@ DEFAULT_CONFIG = {
     "default_place_id": PS99_PLACE_ID,
     "active_launch_uri": f"roblox://placeId={PS99_PLACE_ID}",
     "active_label": f"Pet Sim 99 ({PS99_PLACE_ID})",
+    "low_pop_server": False,          # v4.9: tim server cong khai it nguoi (sortOrder=Asc)
+    "low_pop_cache_sec": 20,          # v4.9: thoi gian tai su dung ket qua quet server (sec)
     "check_executor_method": "auto",
     "change_accounts": False,
     "change_accounts_custom": False,
@@ -80,6 +88,7 @@ DEFAULT_CONFIG = {
     "boot_confirm_sec": 14,
     "crash_verify_sec": 3,
     "strict_joined_gate": True,       # v4.6: bat buoc tab truoc 'Joined' moi mo tab sau
+    "post_join_delay_sec": 15,        # v4.8: doi sau khi tab truoc Joined moi mo tab sau
     "joined_wait_timeout_sec": 180,   # v4.6: max cho 1 tab len 'Joined' truoc khi restart no
     "noka_auth_wait_sec": 4,
     "crash_cooldown_sec": 18,
@@ -128,7 +137,7 @@ ASCII_BANNER = f"""{C_BOLD}{C_BLUE}
 # EMBEDDED LUA AUTOEXECUTE SUITE (CRASH-SAFE LOW-RAM PS99 HEADLESS + BRIDGE)
 # ==============================================================================
 LUA_HEADLESS_RAM = r"""--!optimize 2
--- Managed by XUANTAM REJOIN v4.6: Crash-Safe Multi-Tab Headless (Zero-Thrash RAM + 5 FPS Idle)
+-- Managed by XUANTAM REJOIN v4.9: Crash-Safe Multi-Tab Headless (Zero-Thrash RAM + 5 FPS Idle)
 local HEADLESS_CFG_SIG = "xuantam_v91_safe_10tab_8_5"
 if getgenv and getgenv().__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and getgenv().__XUANTAM_HEADLESS_ACTIVE then return end
 local HEADLESS_RUN_ID = 0
@@ -551,7 +560,7 @@ task.spawn(function()
 end)
 """
 
-LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v4.6: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
+LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v4.9: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
 local BRIDGE_VER = 16
 if getgenv and getgenv().__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then
@@ -689,7 +698,7 @@ task.spawn(function()
 end)
 """
 
-LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v4.6: High-Contrast Account Name Overlay
+LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v4.9: High-Contrast Account Name Overlay
 if getgenv and getgenv().__XUANTAM_TAB_OVERLAY then return end
 if getgenv then getgenv().__XUANTAM_TAB_OVERLAY = true end
 
@@ -738,6 +747,142 @@ LUA_SCRIPTS_MAP = {
     "xuantam_console_bridge.lua": LUA_CONSOLE_BRIDGE,
     "xuantam_tabname.lua": LUA_TABNAME,
 }
+
+# ==============================================================================
+# LOW-POPULATION PUBLIC SERVER FINDER (SORTORDER=ASC)
+# ==============================================================================
+_LOW_POP_CACHE = {}
+_LOW_POP_CACHE_LOCK = threading.Lock()
+
+
+def _http_get_json_public(url, timeout=10):
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+    }
+    if not HAS_WORKING_SSL:
+        curl_bin = None
+        for cand in ("/data/data/com.termux/files/usr/bin/curl", "/system/bin/curl", "curl"):
+            if cand == "curl" or os.path.isfile(cand):
+                curl_bin = cand
+                break
+        if not curl_bin:
+            return False, {}, "curl not available"
+        cmd = [curl_bin, "-sS", "-k", "-m", str(timeout), "-w", "\n%{http_code}"]
+        for k, v in headers.items():
+            cmd.extend(["-H", f"{k}: {v}"])
+        cmd.append(url)
+        rc, out, err = run_cmd(cmd, timeout=timeout + 3)
+        if rc != 0 or "\n" not in out:
+            return False, {}, err or f"curl rc={rc}"
+        raw_body, code_str = out.rsplit("\n", 1)
+        try:
+            code = int(code_str.strip())
+        except Exception:
+            code = 0
+        if code != 200:
+            return False, {}, f"HTTP {code}"
+        try:
+            return True, json.loads(raw_body), ""
+        except Exception as e:
+            return False, {}, str(e)
+
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.getcode() != 200:
+                return False, {}, f"HTTP {resp.getcode()}"
+            raw = resp.read().decode("utf-8", errors="ignore")
+            return True, json.loads(raw), ""
+    except urllib.error.HTTPError as e:
+        return False, {}, f"HTTP {e.code}"
+    except Exception as e:
+        if "ssl" in str(e).lower() or "x509" in str(e).lower():
+            return _http_get_json_public(url, timeout=timeout)
+        return False, {}, str(e)
+
+
+def find_low_pop_server(place_id, cache_sec=20.0):
+    """
+    Queries Roblox Public Servers API with sortOrder=Asc to find an available
+    server with the lowest player count (playing < maxPlayers).
+    Returns (job_id_str, info_summary_str).
+    """
+    pid_str = str(place_id or PS99_PLACE_ID).strip()
+    if not pid_str.isdigit():
+        return "", "Invalid Place ID"
+
+    ttl = max(5.0, float(cache_sec))
+    now = time.time()
+    with _LOW_POP_CACHE_LOCK:
+        cached = _LOW_POP_CACHE.get(pid_str)
+        if cached and (now - cached[0]) < ttl:
+            return cached[1], cached[2]
+
+    url = f"https://games.roblox.com/v1/games/{pid_str}/servers/Public?sortOrder=Asc&limit=100"
+    ok, data, err = _http_get_json_public(url, timeout=10)
+    if not ok or not isinstance(data, dict):
+        return "", f"API error ({err})"
+
+    rows = data.get("data") or []
+    candidates = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        jid = str(item.get("id") or "").strip()
+        if not jid:
+            continue
+        playing = int(item.get("playing") or 0)
+        max_p = int(item.get("maxPlayers") or 0)
+        if max_p > 0 and playing >= max_p:
+            continue
+        candidates.append((playing, max_p, jid))
+
+    if not candidates:
+        return "", "No open server found"
+
+    candidates.sort(key=lambda x: (x[0], -x[1]))
+    top_tier = [c for c in candidates if c[0] == candidates[0][0]]
+    chosen_playing, chosen_max, chosen_jid = random.choice(top_tier)
+    summary = f"{chosen_jid[:8]}.. ({chosen_playing}/{chosen_max or '?'})"
+
+    with _LOW_POP_CACHE_LOCK:
+        _LOW_POP_CACHE[pid_str] = (time.time(), chosen_jid, summary)
+    return chosen_jid, summary
+
+
+def build_effective_launch_uri(base_uri, place_id, low_pop=False, cache_sec=20.0):
+    """
+    Applies `gameInstanceId` from `find_low_pop_server` when `low_pop=True`
+    and `base_uri` is a plain place launch URI (does not override VIP `linkCode`
+    or share links). Returns (final_uri, note_str).
+    """
+    uri = (base_uri or "").strip()
+    pid = str(place_id or PS99_PLACE_ID).strip()
+    if not uri:
+        uri = f"roblox://placeId={pid}"
+
+    if not low_pop:
+        return uri, ""
+
+    low_u = uri.lower()
+    if "linkcode=" in low_u or "privateserverlinkcode=" in low_u or "/share" in low_u:
+        return uri, "kept VIP/share link"
+
+    m_p = re.search(r'placeId=(\d+)', uri, re.I)
+    target_pid = m_p.group(1) if m_p else pid
+    jid, info = find_low_pop_server(target_pid, cache_sec=cache_sec)
+    if not jid:
+        return uri, f"fallback placeId ({info})"
+
+    sep = "&" if "?" in uri or "://" in uri and "=" in uri else "?"
+    if "://" in uri and "?" not in uri and "&" not in uri:
+        sep = "&"
+    return f"{uri}{sep}gameInstanceId={jid}", f"low-pop {info}"
+
 
 # ==============================================================================
 # DISCORD LUARMOR AUTO RESET HWID ENGINE (OPTION 15)
@@ -1840,6 +1985,9 @@ def sync_package_map(cfg, pkg_map, allow_auto_add=True):
             del pkg_map[p]
             removed.append(p)
             changed = True
+        elif "enabled" not in pkg_map[p]:
+            pkg_map[p]["enabled"] = True
+            changed = True
 
     if (allow_auto_add and cfg.get("auto_sync_packages", True)) or (not pkg_map and live_pkgs):
         default_pid = cfg.get("default_place_id", PS99_PLACE_ID)
@@ -1854,7 +2002,8 @@ def sync_package_map(cfg, pkg_map, allow_auto_add=True):
                     "user_id": uid,
                     "place_id": default_pid,
                     "launch_uri": active_uri,
-                    "label": active_label
+                    "label": active_label,
+                    "enabled": True,
                 }
                 added.append(p)
                 changed = True
@@ -1862,6 +2011,13 @@ def sync_package_map(cfg, pkg_map, allow_auto_add=True):
     if changed:
         atomic_write_json(PACKAGES_PATH, pkg_map)
     return pkg_map, removed, added
+
+
+def is_tab_enabled(pkg_map, pkg):
+    info = pkg_map.get(pkg)
+    if not isinstance(info, dict):
+        return True
+    return bool(info.get("enabled", True))
 
 
 def get_running_pids(known_pkgs=None):
@@ -2041,7 +2197,7 @@ def _resolve_launcher_component(pkg, user_id="0"):
 
 
 # ==============================================================================
-# v4.6 SINGLE-LAUNCH & STRICT JOINED-FIRST GATE
+# v4.6/v4.7/v4.8 SINGLE-LAUNCH, STRICT JOINED GATE & POST-JOIN DELAY
 # ==============================================================================
 def get_pkg_pid_starttime(pkg):
     try:
@@ -2074,18 +2230,20 @@ def wait_pkg_fully_dead(pkg, timeout_sec=6.0):
 
 class LaunchCoordinator:
     """
-    v4.6 SINGLE-FLIGHT + STRICT JOINED GATE:
+    v4.6/v4.7/v4.8 SINGLE-FLIGHT + STRICT JOINED GATE + POST-JOIN DELAY:
       - Chi 1 tab duoc o trong pha launch tai 1 thoi diem.
       - Khi strict_joined_gate=True: neu co bat ky tab nao dang trong phien
         launch (was_running va chua session_world_ready, hoac dang cho verify
-        crash), gate van khoa cho den khi tab do duoc xac nhan 'Joined'.
+        crash), gate van khoa cho den khi tab do duoc xac nhan 'Joined' VA
+        cho du `post_join_delay_sec` giay.
     """
 
-    def __init__(self, boot_confirm_sec=14.0, strict_joined_gate=True):
+    def __init__(self, boot_confirm_sec=14.0, strict_joined_gate=True, post_join_delay_sec=15.0):
         self._lock = threading.Lock()
         self._active_pkg = None
         self.boot_confirm_sec = max(8.0, float(boot_confirm_sec))
         self.strict_joined_gate = bool(strict_joined_gate)
+        self.post_join_delay_sec = max(0.0, float(post_join_delay_sec))
 
     def begin_launch(self, pkg):
         with self._lock:
@@ -2103,11 +2261,13 @@ class LaunchCoordinator:
         with self._lock:
             return self._active_pkg is not None
 
-    def blocking_pkg(self, state, pids, now, boot_settle_sec, joined_wait_timeout_sec=180.0):
-        """Returns name of a tab that must reach 'Joined' (or settle) before another tab opens."""
+    def blocking_pkg(self, state, pids, now, boot_settle_sec, joined_wait_timeout_sec=180.0, pkg_map=None):
+        """Returns name of a tab that must reach 'Joined' + post_join_delay (or settle) before another tab opens."""
         gate_sec = max(float(boot_settle_sec), self.boot_confirm_sec)
         max_wait = max(float(gate_sec), float(joined_wait_timeout_sec))
         for p, st in state.items():
+            if pkg_map is not None and not is_tab_enabled(pkg_map, p):
+                continue
             if not st.get("was_running"):
                 if float(st.get("pid_missing_since", 0.0)) > 0.0:
                     return p
@@ -2116,6 +2276,12 @@ class LaunchCoordinator:
             if launched_at <= 0.0:
                 continue
             if st.get("session_world_ready"):
+                joined_at = float(st.get("joined_at", 0.0))
+                if joined_at > 0.0 and self.post_join_delay_sec > 0.0:
+                    if (now - joined_at) < self.post_join_delay_sec:
+                        return p
+                if p not in pids:
+                    return p
                 continue
             elapsed = now - launched_at
             if self.strict_joined_gate:
@@ -2342,7 +2508,7 @@ def print_header(cfg, cpu_pct=None, ram_pct=None):
         print(ASCII_BANNER)
     else:
         w_box = max(36, cols - 2)
-        title = "⚡ XUANTAM REJOIN v4.6 ⚡"
+        title = "⚡ XUANTAM REJOIN v4.9 ⚡"
         print(f"{C_BOLD}{C_BLUE}╔{'═'*w_box}╗{C_RESET}")
         print(f"{C_BOLD}{C_BLUE}║{C_CYAN}{title:^{w_box}}{C_BLUE}║{C_RESET}")
         print(f"{C_BOLD}{C_BLUE}╚{'═'*w_box}╝{C_RESET}")
@@ -2355,6 +2521,8 @@ def print_header(cfg, cpu_pct=None, ram_pct=None):
     print(f"{C_GREEN}Auto block: {C_YELLOW if cfg.get('auto_block') else C_RED}{'Enable' if cfg.get('auto_block') else 'Disable'}{C_RESET}")
     hwid_on = bool(cfg.get("auto_reset_hwid") and clean_discord_token(cfg.get("discord_token", "")))
     print(f"{C_GREEN}Auto Reset HWID: {C_YELLOW if hwid_on else C_RED}{'Enable' if hwid_on else 'Disable'}{C_RESET}")
+    low_pop_on = bool(cfg.get("low_pop_server", False))
+    print(f"{C_GREEN}Low-Pop Server: {C_YELLOW if low_pop_on else C_RED}{'Enable' if low_pop_on else 'Disable'}{C_RESET}")
     dev_model, dev_aid = get_device_hw_info()
     hw_line = f"Device HWID: {dev_model} | ID: {dev_aid}"
     if len(hw_line) > cols - 1:
@@ -2415,26 +2583,35 @@ def print_menu(cfg):
     row(14, "Exit", C_RED)
     row(15, "🔑 Auto Reset HWID (Discord + Token)", C_CYAN)
     print(bot)
-    footer = f"Game: PS99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | Joined-First Gate"
+    pj_delay = int(cfg.get("post_join_delay_sec", 15))
+    lp_tag = "LowPop" if cfg.get("low_pop_server", False) else "Std"
+    footer = f"Game: PS99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | {lp_tag} | Joined+{pj_delay}s"
     print(f"{C_DIM}{_fit(footer, cols - 1)}{C_RESET}")
 
 
 # ==============================================================================
-# AUTO REJOIN ENGINE (STRICT 1-TAB-JOINED-BEFORE-NEXT + AUTO HWID RESET)
+# AUTO REJOIN ENGINE (STRICT 1-TAB-JOINED + POST-JOIN DELAY + LOW-POP + ON/OFF)
 # ==============================================================================
-def _make_initial_tab_state(now, idx, stagger, strict_joined_gate=True):
-    if strict_joined_gate:
+def _make_initial_tab_state(now, idx, stagger, strict_joined_gate=True, enabled=True):
+    if not enabled:
+        init_status = "Disabled (OFF)"
+        init_color = C_DIM
+        init_next_at = now + 999999.0
+    elif strict_joined_gate:
         init_status = "Initializing" if idx == 0 else "Queued (waiting prev Joined)..."
+        init_color = C_YELLOW
         init_next_at = now if idx == 0 else now + 999999.0
     else:
         init_status = "Initializing" if idx == 0 else f"Waiting turn to launch ({idx * stagger}s)..."
+        init_color = C_YELLOW
         init_next_at = now + (idx * stagger)
 
     return {
         "status": init_status,
-        "color": C_YELLOW,
+        "color": init_color,
         "next_launch_at": init_next_at,
         "launched_at": 0.0,
+        "joined_at": 0.0,
         "last_force_kill": now,
         "was_running": False,
         "session_hb_seen": False,
@@ -2451,26 +2628,33 @@ def _make_initial_tab_state(now, idx, stagger, strict_joined_gate=True):
     }
 
 
-def _has_earlier_unjoined_tab(pkg_list, current_pkg, state, pids, strict_joined_gate):
+def _find_blocking_earlier_tab(pkg_list, current_pkg, state, pids, strict_joined_gate, now, post_join_delay_sec, pkg_map=None):
     """
-    When strict_joined_gate is True, no tab later in the queue may open while an
-    earlier tab has not yet reached 'Joined' (or is still running/queued to join).
+    Returns (blocking_pkg, reason_str) if an earlier ENABLED tab has either not
+    yet reached 'Joined' or is still inside its `post_join_delay_sec` cooldown.
     """
     if not strict_joined_gate:
-        return None
+        return None, ""
     for other_p in pkg_list:
         if other_p == current_pkg:
             break
+        if pkg_map is not None and not is_tab_enabled(pkg_map, other_p):
+            continue
         st_o = state.get(other_p)
         if not st_o:
             continue
         if st_o.get("status") == "Blocked":
             continue
         if not st_o.get("session_world_ready"):
-            return other_p
+            return other_p, "unjoined"
         if other_p not in pids:
-            return other_p
-    return None
+            return other_p, "unjoined"
+        joined_at = float(st_o.get("joined_at", 0.0))
+        if joined_at > 0.0 and post_join_delay_sec > 0.0:
+            rem = post_join_delay_sec - (now - joined_at)
+            if rem > 0.0:
+                return other_p, f"delay:{int(rem + 0.999)}s"
+    return None, ""
 
 
 def run_auto_rejoin(cfg, pkg_map, bypass=False):
@@ -2488,11 +2672,18 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     except Exception:
         force_kill_min = 0
 
+    enabled_pkgs = [p for p in sorted(pkg_map.keys()) if is_tab_enabled(pkg_map, p)]
     dirs_ok, rep_init, ok_init = 0, 0, 0
-    if cfg.get("auto_deploy_lua", True):
-        dirs_ok, rep_init, ok_init = verify_and_repair_autoexecute(list(pkg_map.keys()), force_rewrite=True)
+    if cfg.get("auto_deploy_lua", True) and enabled_pkgs:
+        dirs_ok, rep_init, ok_init = verify_and_repair_autoexecute(enabled_pkgs, force_rewrite=True)
 
-    print(f"{C_WHITE}Starting sequential Joined-gated auto rejoin...{C_RESET}")
+    post_join_delay_sec = max(0.0, float(cfg.get("post_join_delay_sec", 15)))
+    low_pop_enabled = bool(cfg.get("low_pop_server", False))
+    low_pop_cache_sec = max(5.0, float(cfg.get("low_pop_cache_sec", 20)))
+    print(
+        f"{C_WHITE}Starting Joined-gated auto rejoin ({len(enabled_pkgs)}/{len(pkg_map)} tab ON, "
+        f"post-join {int(post_join_delay_sec)}s, low-pop {'ON' if low_pop_enabled else 'OFF'})...{C_RESET}"
+    )
     time.sleep(0.5)
 
     mon = SystemMonitor()
@@ -2505,20 +2696,27 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     strict_joined_gate = bool(cfg.get("strict_joined_gate", True))
     joined_wait_timeout_sec = max(60.0, float(cfg.get("joined_wait_timeout_sec", 180)))
 
-    for idx, p in enumerate(pkg_list):
+    enabled_order = 0
+    for p in pkg_list:
         uname, uid = extract_account_info(p)
         if uname != "Unknown":
             pkg_map[p]["username"] = uname
         if uid:
             pkg_map[p]["user_id"] = uid
-        state[p] = _make_initial_tab_state(now, idx, stagger, strict_joined_gate=strict_joined_gate)
+        tab_on = is_tab_enabled(pkg_map, p)
+        state[p] = _make_initial_tab_state(
+            now, enabled_order if tab_on else 99, stagger,
+            strict_joined_gate=strict_joined_gate, enabled=tab_on
+        )
+        if tab_on:
+            enabled_order += 1
 
     logs = [
         "Pre-checking captcha for all accounts...",
         "Starting captcha thread...",
         "[captcha] No valid solver URLs configured - third-party sending disabled.",
         f"Hold Delta Mode: {cfg.get('hold_delta_mode', 'auto')}",
-        f"[Gate] Strict Joined Gate: {'ON' if strict_joined_gate else 'OFF'} (timeout {int(joined_wait_timeout_sec)}s).",
+        f"[Gate] Joined Gate: {'ON' if strict_joined_gate else 'OFF'} | Delay: {int(post_join_delay_sec)}s | LowPop: {'ON' if low_pop_enabled else 'OFF'}.",
     ]
     if cfg.get("auto_deploy_lua", True):
         logs.append(f"[Autoexec] Verified {dirs_ok} folder(s) ({rep_init + ok_init} Lua files ready).")
@@ -2562,6 +2760,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     coordinator = LaunchCoordinator(
         boot_confirm_sec=float(cfg.get("boot_confirm_sec", 14)),
         strict_joined_gate=strict_joined_gate,
+        post_join_delay_sec=post_join_delay_sec,
     )
 
     last_sync_at = now
@@ -2570,18 +2769,24 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
     def _gate_holder(pids_snapshot):
         return coordinator.blocking_pkg(
-            state, pids_snapshot, time.time(), boot_settle_sec, joined_wait_timeout_sec
+            state, pids_snapshot, time.time(), boot_settle_sec, joined_wait_timeout_sec, pkg_map=pkg_map
         )
 
     try:
         while running:
             now = time.time()
+            post_join_delay_sec = max(0.0, float(cfg.get("post_join_delay_sec", 15)))
+            coordinator.post_join_delay_sec = post_join_delay_sec
+            low_pop_enabled = bool(cfg.get("low_pop_server", False))
+            low_pop_cache_sec = max(5.0, float(cfg.get("low_pop_cache_sec", 20)))
 
             if cfg.get("auto_deploy_lua", True) and (now - last_autoexec_audit_at) >= autoexec_audit_sec:
                 last_autoexec_audit_at = now
-                d_cnt, rep_cnt, _ = verify_and_repair_autoexecute(pkg_list, force_rewrite=False)
-                if rep_cnt > 0:
-                    add_log(f"[Autoexec] Missing Lua detected -> auto-reimported {rep_cnt} file(s) into {d_cnt} dir(s)!")
+                active_for_audit = [p for p in pkg_list if is_tab_enabled(pkg_map, p)]
+                if active_for_audit:
+                    d_cnt, rep_cnt, _ = verify_and_repair_autoexecute(active_for_audit, force_rewrite=False)
+                    if rep_cnt > 0:
+                        add_log(f"[Autoexec] Missing Lua detected -> auto-reimported {rep_cnt} file(s) into {d_cnt} dir(s)!")
 
             if (now - last_sync_at) >= sync_interval:
                 last_sync_at = now
@@ -2595,9 +2800,12 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         pkg_map[ap]["username"] = uname
                     if uid:
                         pkg_map[ap]["user_id"] = uid
-                    state[ap] = _make_initial_tab_state(now, 99, stagger, strict_joined_gate=strict_joined_gate)
+                    tab_on = is_tab_enabled(pkg_map, ap)
+                    state[ap] = _make_initial_tab_state(
+                        now, 99, stagger, strict_joined_gate=strict_joined_gate, enabled=tab_on
+                    )
                     state[ap]["next_launch_at"] = time.time() + stagger
-                    if cfg.get("auto_deploy_lua", True):
+                    if tab_on and cfg.get("auto_deploy_lua", True):
                         verify_and_repair_autoexecute([ap], force_rewrite=True)
                     add_log(f"[Sync] Auto-added new Roblox app: {ap}")
                 pkg_list = sorted(pkg_map.keys())
@@ -2622,6 +2830,17 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 st = state[p]
                 uname = info.get("username", "Unknown")
                 uid = str(info.get("user_id", ""))
+
+                if not is_tab_enabled(pkg_map, p):
+                    st["was_running"] = False
+                    st["session_hb_seen"] = False
+                    st["session_world_ready"] = False
+                    st["joined_at"] = 0.0
+                    st["boot_confirmed"] = False
+                    st["pid_missing_since"] = 0.0
+                    st["status"] = "Disabled (OFF)"
+                    st["color"] = C_DIM
+                    continue
 
                 if cfg.get("auto_block") and (uname in blocked_set or uid in blocked_set or p in blocked_set):
                     st["status"] = "Blocked"
@@ -2652,6 +2871,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                     st["was_running"] = False
                     st["session_hb_seen"] = False
                     st["session_world_ready"] = False
+                    st["joined_at"] = 0.0
                     st["boot_confirmed"] = False
                     st["launch_pid_starttime"] = 0
                     st["pid_missing_since"] = now
@@ -2668,6 +2888,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 if not pid:
                     st["boot_confirmed"] = False
                     st["session_world_ready"] = False
+                    st["joined_at"] = 0.0
                     if st["was_running"]:
                         if st["pid_missing_since"] == 0.0:
                             st["pid_missing_since"] = now
@@ -2683,6 +2904,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         st["was_running"] = False
                         st["session_hb_seen"] = False
                         st["session_world_ready"] = False
+                        st["joined_at"] = 0.0
                         st["last_seen_hb_ts"] = 0
                         st["launched_at"] = 0.0
                         st["no_hb_warned"] = False
@@ -2701,10 +2923,16 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         hwid_worker.request_reset(f"Crash recovery: {p}")
                         continue
 
-                    # --- not running: check strict joined gate first ---
-                    earlier_unjoined = _has_earlier_unjoined_tab(pkg_list, p, state, pids, strict_joined_gate)
-                    if earlier_unjoined:
-                        st["status"] = f"Wait {earlier_unjoined[:10]} Joined..."
+                    # --- not running: check strict joined gate + post-join delay first ---
+                    earlier_pkg, earlier_reason = _find_blocking_earlier_tab(
+                        pkg_list, p, state, pids, strict_joined_gate, now, post_join_delay_sec, pkg_map=pkg_map
+                    )
+                    if earlier_pkg:
+                        if earlier_reason.startswith("delay:"):
+                            rem_s = earlier_reason.split(":", 1)[1]
+                            st["status"] = f"After {earlier_pkg[:8]} join ({rem_s})..."
+                        else:
+                            st["status"] = f"Wait {earlier_pkg[:10]} Joined..."
                         st["color"] = C_YELLOW
                         continue
 
@@ -2761,9 +2989,16 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                             try:
                                 wait_pkg_fully_dead(p, 5.0)
                                 _pre_pid, _pre_start = get_pkg_pid_starttime(p)
+                                base_uri = info.get("launch_uri") or cfg.get("active_launch_uri") or f"roblox://placeId={cfg.get('default_place_id', PS99_PLACE_ID)}"
+                                target_pid = info.get("place_id") or cfg.get("default_place_id", PS99_PLACE_ID)
+                                eff_uri, srv_note = build_effective_launch_uri(
+                                    base_uri, target_pid, low_pop=low_pop_enabled, cache_sec=low_pop_cache_sec
+                                )
+                                if srv_note:
+                                    add_log(f"[Server] {p}: {srv_note}")
                                 launched_ok = launch_roblox_package(
                                     p,
-                                    info.get("launch_uri", f"roblox://placeId={PS99_PLACE_ID}"),
+                                    eff_uri,
                                     bypass=bypass,
                                     change_face_id=cfg.get("change_acc_face_id", False),
                                     noka_auth_wait=float(cfg.get("noka_auth_wait_sec", 4))
@@ -2777,6 +3012,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 st["was_running"] = True
                                 st["session_hb_seen"] = False
                                 st["session_world_ready"] = False
+                                st["joined_at"] = 0.0
                                 st["last_seen_hb_ts"] = 0
                                 st["launched_at"] = now_after
                                 st["last_force_kill"] = now_after
@@ -2815,6 +3051,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 if cur_start and st["launch_pid_starttime"] and cur_start != st["launch_pid_starttime"]:
                     st["launch_pid_starttime"] = cur_start
                     st["launched_at"] = now
+                    st["joined_at"] = 0.0
                     st["boot_confirmed"] = False
                     st["session_hb_seen"] = False
                     st["session_world_ready"] = False
@@ -2837,6 +3074,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                     if hb.get("error_prompt") or hb.get("error_code"):
                         ecode = str(hb.get("error_code") or "Disconnect")
                         st["session_world_ready"] = False
+                        st["joined_at"] = 0.0
                         if ecode in ("267", "273") and cfg.get("change_accounts"):
                             new_ck = pull_next_unused_cookie(cfg)
                             if new_ck:
@@ -2860,16 +3098,26 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                     if hb.get("world_ready") or hb.get("game_loaded"):
                         if not st["session_world_ready"]:
                             st["session_world_ready"] = True
+                            st["joined_at"] = now
                             st["boot_confirmed"] = True
-                            add_log(f"[Joined ✓] {p} confirmed Joined -> next tab unlocked.")
-                        st["status"] = "Joined"
+                            if strict_joined_gate and post_join_delay_sec > 0.0:
+                                add_log(f"[Joined ✓] {p} Joined -> waiting {int(post_join_delay_sec)}s before next tab.")
+                            else:
+                                add_log(f"[Joined ✓] {p} confirmed Joined -> next tab unlocked.")
+                        rem_delay = max(0.0, post_join_delay_sec - (now - float(st["joined_at"] or now)))
+                        if strict_joined_gate and post_join_delay_sec > 0.0 and rem_delay > 0.0:
+                            st["status"] = f"Joined (+{int(rem_delay + 0.999)}s)"
+                        else:
+                            st["status"] = "Joined"
                         st["color"] = C_GREEN
                     else:
                         st["session_world_ready"] = False
+                        st["joined_at"] = 0.0
                         st["status"] = f"Loading world ({int(uptime)}s)..."
                         st["color"] = C_YELLOW
                 else:
                     st["session_world_ready"] = False
+                    st["joined_at"] = 0.0
                     if st["session_hb_seen"] and hb_age > hb_timeout:
                         add_log(f"[Freeze] {p} heartbeat froze > {hb_timeout}s -> restarting cleanly.")
                         force_stop_package(p)
@@ -3019,13 +3267,15 @@ def option_select_packages_and_link(cfg, pkg_map):
     new_map = {p: info for p, info in pkg_map.items() if p in live_set}
     for p in chosen:
         uname, uid = extract_account_info(p)
+        prev_enabled = new_map.get(p, {}).get("enabled", True)
         new_map[p] = {
             "package": p,
             "username": uname,
             "user_id": uid,
             "place_id": place_id,
             "launch_uri": launch_uri,
-            "label": label
+            "label": label,
+            "enabled": bool(prev_enabled),
         }
     atomic_write_json(PACKAGES_PATH, new_map)
     print(f"{C_GREEN}[✓] Saved {len(chosen)} package(s) -> {label}{C_RESET}")
@@ -3046,7 +3296,8 @@ def option_list_selected(cfg, pkg_map):
         for i, (p, info) in enumerate(sorted(pkg_map.items()), 1):
             ck = read_cookie_from_package(p)
             ck_stat = f"{C_GREEN}Cookie OK{C_RESET}" if ck else f"{C_RED}No Cookie{C_RESET}"
-            print(f"  {C_PURPLE}[{i}]{C_RESET} {C_CYAN}{p}{C_RESET} | User: {C_GREEN}{info.get('username','Unknown')}{C_RESET} | {C_WHITE}{info.get('label','Pet Sim 99')}{C_RESET} | {ck_stat}")
+            en_stat = f"{C_GREEN}ON{C_RESET}" if info.get("enabled", True) else f"{C_RED}OFF{C_RESET}"
+            print(f"  {C_PURPLE}[{i}]{C_RESET} [{en_stat}] {C_CYAN}{p}{C_RESET} | User: {C_GREEN}{info.get('username','Unknown')}{C_RESET} | {C_WHITE}{info.get('label','Pet Sim 99')}{C_RESET} | {ck_stat}")
     input("\nPress Enter to return...")
 
 
@@ -3068,16 +3319,19 @@ def option_auto_select_all(cfg):
     cfg["active_label"] = label
     atomic_write_json(CONFIG_PATH, cfg)
 
+    old_map = load_json(PACKAGES_PATH, {})
     new_map = {}
     for p in pkgs:
         uname, uid = extract_account_info(p)
+        prev_enabled = old_map.get(p, {}).get("enabled", True) if isinstance(old_map, dict) else True
         new_map[p] = {
             "package": p,
             "username": uname,
             "user_id": uid,
             "place_id": place_id,
             "launch_uri": launch_uri,
-            "label": label
+            "label": label,
+            "enabled": bool(prev_enabled),
         }
     atomic_write_json(PACKAGES_PATH, new_map)
     print(f"{C_GREEN}[✓] Auto-selected all {len(new_map)} Roblox package(s) -> {label}{C_RESET}")
@@ -3089,9 +3343,10 @@ def option_open_all_tabs(cfg, pkg_map):
     clear_screen()
     print_header(cfg)
     pkg_map, _, _ = sync_package_map(cfg, pkg_map, allow_auto_add=True)
-    pkgs = sorted(pkg_map.keys()) if pkg_map else get_installed_roblox_packages()
+    all_pkgs = sorted(pkg_map.keys()) if pkg_map else get_installed_roblox_packages()
+    pkgs = [p for p in all_pkgs if is_tab_enabled(pkg_map, p)]
     if not pkgs:
-        print(f"{C_RED}[✗] No Roblox packages found!{C_RESET}")
+        print(f"{C_RED}[✗] No enabled Roblox packages found! (Check Option 13 -> Toggle tabs){C_RESET}")
         input("Press Enter to return...")
         return
 
@@ -3101,11 +3356,17 @@ def option_open_all_tabs(cfg, pkg_map):
 
     delay = max(5, int(cfg.get("stagger_delay_sec", 35)))
     default_pid = cfg.get("default_place_id", PS99_PLACE_ID)
-    print(f"\n{C_CYAN}Opening {len(pkgs)} tab(s) with {delay}s stagger delay...{C_RESET}")
+    low_pop_on = bool(cfg.get("low_pop_server", False))
+    low_pop_ttl = max(5.0, float(cfg.get("low_pop_cache_sec", 20)))
+    print(f"\n{C_CYAN}Opening {len(pkgs)} enabled tab(s) with {delay}s stagger delay...{C_RESET}")
     for i, p in enumerate(pkgs, 1):
         relieve_system_memory()
-        uri = pkg_map.get(p, {}).get("launch_uri", f"roblox://placeId={default_pid}")
-        print(f"  [{i}/{len(pkgs)}] Opening {C_GREEN}{p}{C_RESET} -> {uri}")
+        p_info = pkg_map.get(p, {})
+        base_uri = p_info.get("launch_uri", f"roblox://placeId={default_pid}")
+        p_pid = p_info.get("place_id", default_pid)
+        uri, srv_note = build_effective_launch_uri(base_uri, p_pid, low_pop=low_pop_on, cache_sec=low_pop_ttl)
+        extra_info = f" ({srv_note})" if srv_note else ""
+        print(f"  [{i}/{len(pkgs)}] Opening {C_GREEN}{p}{C_RESET} -> {uri}{extra_info}")
         ok = launch_roblox_package(p, uri, bypass=False, change_face_id=cfg.get("change_acc_face_id", False), noka_auth_wait=float(cfg.get("noka_auth_wait_sec", 4)))
         if not ok:
             print(f"  {C_RED}[!] {p} failed to open - skipping without delay.{C_RESET}")
@@ -3113,7 +3374,7 @@ def option_open_all_tabs(cfg, pkg_map):
         shield_running_roblox_pids(get_running_pids(pkgs))
         if i < len(pkgs):
             time.sleep(delay)
-    print(f"{C_GREEN}[✓] All Roblox tabs opened.{C_RESET}")
+    print(f"{C_GREEN}[✓] All enabled Roblox tabs opened.{C_RESET}")
     input("Press Enter to return...")
 
 
@@ -3296,14 +3557,74 @@ def option_download_apk(cfg):
     input("Press Enter to return...")
 
 
-def option_configuration(cfg):
+def _submenu_toggle_tabs(cfg, pkg_map):
+    """Submenu in Configuration: enable or disable individual tabs from running/rejoining."""
+    pkg_map, _, _ = sync_package_map(cfg, pkg_map, allow_auto_add=True)
+    while True:
+        clear_screen()
+        print_header(cfg)
+        pkgs = sorted(pkg_map.keys())
+        print(f"\n{C_YELLOW}⚙ Bat / Tat tung Tab (Enable / Disable Run & Rejoin){C_RESET}")
+        if not pkgs:
+            print(f"{C_RED}[✗] Khong tim thay package Roblox nao!{C_RESET}")
+            input("Press Enter to return...")
+            return pkg_map
+
+        en_count = sum(1 for p in pkgs if is_tab_enabled(pkg_map, p))
+        print(f"{C_DIM}Dang bat: {en_count}/{len(pkgs)} tab (Tab OFF se khong mo va khong rejoin){C_RESET}\n")
+        for idx, p in enumerate(pkgs, 1):
+            info = pkg_map[p]
+            uname = info.get("username", "Unknown")
+            if uname == "Unknown":
+                uname, uid = extract_account_info(p)
+                if uname != "Unknown":
+                    info["username"] = uname
+                if uid:
+                    info["user_id"] = uid
+            on = is_tab_enabled(pkg_map, p)
+            badge = f"{C_GREEN}[ ON  ]{C_RESET}" if on else f"{C_RED}[ OFF ]{C_RESET}"
+            u_disp = mask_name(uname, cfg.get("mask_usernames", True))
+            print(f"  {C_PURPLE}[{idx:2d}]{C_RESET} {badge} {C_CYAN}{p:<18}{C_RESET} ({C_WHITE}{u_disp}{C_RESET})")
+
+        print(f"\n  {C_PURPLE}[ A]{C_RESET} Bat TAT CA tab (Enable All)")
+        print(f"  {C_PURPLE}[ D]{C_RESET} Tat TAT CA tab (Disable All)")
+        print(f"  {C_PURPLE}[ 0]{C_RESET} Quay lai Configuration")
+
+        sel = input(f"\n{C_WHITE}Nhap so tab de bat/tat (vd: 1 hoac 1,3,5): {C_RESET}").strip().lower()
+        if sel in ("0", ""):
+            break
+        elif sel == "a":
+            for p in pkgs:
+                pkg_map[p]["enabled"] = True
+            atomic_write_json(PACKAGES_PATH, pkg_map)
+        elif sel == "d":
+            for p in pkgs:
+                pkg_map[p]["enabled"] = False
+            atomic_write_json(PACKAGES_PATH, pkg_map)
+        else:
+            changed = False
+            for tok in sel.split(","):
+                tok = tok.strip()
+                if tok.isdigit() and 1 <= int(tok) <= len(pkgs):
+                    target_p = pkgs[int(tok) - 1]
+                    pkg_map[target_p]["enabled"] = not is_tab_enabled(pkg_map, target_p)
+                    changed = True
+            if changed:
+                atomic_write_json(PACKAGES_PATH, pkg_map)
+    return pkg_map
+
+
+def option_configuration(cfg, pkg_map):
     while True:
         clear_screen()
         print_header(cfg)
         print(f"\n{C_YELLOW}⚙ Configuration{C_RESET}")
         items = [
             ("default_place_id", "Default Place ID (Pet Sim 99)", str),
+            ("low_pop_server", "Low-pop public server finder (sortOrder=Asc)", bool),
+            ("low_pop_cache_sec", "Low-pop server scan cache TTL (sec)", int),
             ("strict_joined_gate", "Require prev tab Joined before next tab", bool),
+            ("post_join_delay_sec", "Wait after prev tab Joined before next (sec)", int),
             ("joined_wait_timeout_sec", "Max wait for Joined before retry (sec)", int),
             ("check_ui_time", "Check UI time (sec)", int),
             ("boot_grace_sec", "Boot grace time before freeze check (sec)", int),
@@ -3329,13 +3650,19 @@ def option_configuration(cfg):
             ("hwid_reset_cooldown_sec", "HWID Reset cooldown (sec)", int),
         ]
         for idx, (k, label, _) in enumerate(items, 1):
-            print(f"  {C_PURPLE}[{idx:2d}]{C_RESET} {label:<42}: {C_CYAN}{cfg.get(k)}{C_RESET}")
+            print(f"  {C_PURPLE}[{idx:2d}]{C_RESET} {label:<46}: {C_CYAN}{cfg.get(k)}{C_RESET}")
+
+        toggle_idx = len(items) + 1
+        en_cnt = sum(1 for p in pkg_map if is_tab_enabled(pkg_map, p))
+        print(f"  {C_PURPLE}[{toggle_idx:2d}]{C_RESET} {'Bat / Tat tung Tab (Enable/Disable tab)':<46}: {C_GREEN}{en_cnt}/{len(pkg_map)} ON{C_RESET}")
         print(f"  {C_PURPLE}[ 0]{C_RESET} Back to Menu")
 
         sel = input(f"\n{C_WHITE}Select setting to edit: {C_RESET}").strip()
         if sel == "0" or sel == "":
             break
-        if sel.isdigit() and 1 <= int(sel) <= len(items):
+        if sel.isdigit() and int(sel) == toggle_idx:
+            pkg_map = _submenu_toggle_tabs(cfg, pkg_map)
+        elif sel.isdigit() and 1 <= int(sel) <= len(items):
             key, label, typ = items[int(sel) - 1]
             if typ is bool:
                 cfg[key] = not bool(cfg.get(key))
@@ -3347,7 +3674,7 @@ def option_configuration(cfg):
                     except Exception:
                         pass
             atomic_write_json(CONFIG_PATH, cfg)
-    return cfg
+    return cfg, pkg_map
 
 
 def option_auto_reset_hwid(cfg):
@@ -3503,7 +3830,7 @@ def main():
         elif choice == "12":
             option_download_apk(cfg)
         elif choice == "13":
-            cfg = option_configuration(cfg)
+            cfg, pkg_map = option_configuration(cfg, pkg_map)
         elif choice == "14":
             print(f"{C_GREEN}Exited XUANTAM REJOIN.{C_RESET}")
             break
