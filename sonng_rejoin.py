@@ -51,6 +51,7 @@ GITHUB_LUA_FILES = (
     "sonng_headless_ram.lua",
     "sonng_console_bridge.lua",
 )
+HEADLESS_LUA_FILE = "sonng_headless_ram.lua"
 LEGACY_ONECLICK_LUA_FILES = (
     "oneclick_tabname.lua",
     "oneclick_headless_ram.lua",
@@ -341,7 +342,6 @@ class SystemMonitor:
                 c_line = f.readline()
             if c_line.startswith("cpu "):
                 parts = [float(x) for x in c_line.split()[1:8]]
-                # parts: user, nice, system, idle, iowait, irq, softirq
                 idle_all = parts[3] + parts[4]
                 non_idle = parts[0] + parts[1] + parts[2] + parts[5] + parts[6]
                 sys_ticks = idle_all + non_idle
@@ -679,6 +679,23 @@ def _discover_autoexecute_dirs(known_pkgs=None):
                         _add(f"{ext_pkg}/Delta/Autoexecute")
 
     return found
+
+
+def cleanup_headless_lua(known_pkgs=None):
+    removed_count = 0
+    for d in _discover_autoexecute_dirs(known_pkgs):
+        if not os.path.isdir(d):
+            continue
+        for fname in os.listdir(d):
+            if fname == HEADLESS_LUA_FILE or fname.startswith("sonng_headless"):
+                fpath = os.path.join(d, fname)
+                if os.path.isfile(fpath):
+                    try:
+                        os.remove(fpath)
+                        removed_count += 1
+                    except Exception:
+                        pass
+    return removed_count
 
 
 def verify_and_repair_autoexecute(known_pkgs=None, force_rewrite=False, cfg=None, force_download=False):
@@ -1812,10 +1829,13 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
     enabled_pkgs = [p for p in sorted(pkg_map.keys()) if is_tab_enabled(pkg_map, p)]
     dirs_ok, rep_init, ok_init, dl_errs = 0, 0, 0, []
+    removed_headless_init = 0
     if cfg.get("auto_deploy_lua", True) and enabled_pkgs:
         dirs_ok, rep_init, ok_init, dl_errs = verify_and_repair_autoexecute(
             enabled_pkgs, force_rewrite=True, cfg=cfg, force_download=True
         )
+    else:
+        removed_headless_init = cleanup_headless_lua(list(pkg_map.keys()))
 
     post_join_delay_sec = max(0.0, float(cfg.get("post_join_delay_sec", 15)))
     low_pop_enabled = bool(cfg.get("low_pop_server", False))
@@ -1862,6 +1882,8 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
         logs.append(f"[Lua] Synced {rep_init + ok_init} file(s) -> {dirs_ok} Autoexecute dir(s).")
         for err_m in dl_errs[:3]:
             logs.append(f"[Lua Warn] {err_m}")
+    elif removed_headless_init > 0:
+        logs.append(f"[Lua] Removed {removed_headless_init} {HEADLESS_LUA_FILE} file(s) (Headless OFF).")
     if removed_init:
         logs.append(f"[Sync] Removed uninstalled package(s): {', '.join(removed_init)}")
     if added_init:
@@ -1920,15 +1942,20 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
             low_pop_enabled = bool(cfg.get("low_pop_server", False))
             low_pop_cache_sec = max(5.0, float(cfg.get("low_pop_cache_sec", 20)))
 
-            if cfg.get("auto_deploy_lua", True) and (now - last_autoexec_audit_at) >= autoexec_audit_sec:
+            if (now - last_autoexec_audit_at) >= autoexec_audit_sec:
                 last_autoexec_audit_at = now
-                active_for_audit = [p for p in pkg_list if is_tab_enabled(pkg_map, p)]
-                if active_for_audit:
-                    d_cnt, rep_cnt, _, _ = verify_and_repair_autoexecute(
-                        active_for_audit, force_rewrite=False, cfg=cfg, force_download=False
-                    )
-                    if rep_cnt > 0:
-                        add_log(f"[Autoexec] Restored {rep_cnt} Lua file(s) into {d_cnt} dir(s).")
+                if cfg.get("auto_deploy_lua", True):
+                    active_for_audit = [p for p in pkg_list if is_tab_enabled(pkg_map, p)]
+                    if active_for_audit:
+                        d_cnt, rep_cnt, _, _ = verify_and_repair_autoexecute(
+                            active_for_audit, force_rewrite=False, cfg=cfg, force_download=False
+                        )
+                        if rep_cnt > 0:
+                            add_log(f"[Autoexec] Restored {rep_cnt} Lua file(s) into {d_cnt} dir(s).")
+                else:
+                    rm_cnt = cleanup_headless_lua(pkg_list)
+                    if rm_cnt > 0:
+                        add_log(f"[Autoexec] Removed {rm_cnt} {HEADLESS_LUA_FILE} file(s).")
 
             if (now - last_sync_at) >= sync_interval:
                 last_sync_at = now
@@ -1949,6 +1976,8 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                     state[ap]["next_launch_at"] = time.time() + stagger
                     if tab_on and cfg.get("auto_deploy_lua", True):
                         verify_and_repair_autoexecute([ap], force_rewrite=True, cfg=cfg, force_download=False)
+                    elif not cfg.get("auto_deploy_lua", True):
+                        cleanup_headless_lua([ap])
                     add_log(f"[Sync] Auto-added new Roblox app: {ap}")
                 pkg_list = sorted(pkg_map.keys())
                 if not pkg_list:
@@ -2116,6 +2145,8 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
                             if cfg.get("auto_deploy_lua", True):
                                 verify_and_repair_autoexecute([p], force_rewrite=False, cfg=cfg, force_download=False)
+                            else:
+                                cleanup_headless_lua([p])
 
                             st["status"] = "Initializing"
                             st["color"] = C_YELLOW
@@ -2485,6 +2516,10 @@ def option_open_all_tabs(cfg, pkg_map):
         print(f"{C_CYAN}[Lua] Synced {rep + ok} file(s) into {d_cnt} Autoexecute folder(s).{C_RESET}")
         for e in errs:
             print(f"{C_YELLOW}  [!] {e}{C_RESET}")
+    else:
+        rm_cnt = cleanup_headless_lua(all_pkgs)
+        if rm_cnt > 0:
+            print(f"{C_CYAN}[Lua] Removed {rm_cnt} {HEADLESS_LUA_FILE} file(s) (Headless OFF).{C_RESET}")
 
     delay = max(5, int(cfg.get("stagger_delay_sec", 35)))
     default_pid = cfg.get("default_place_id", PS99_PLACE_ID)
@@ -2799,6 +2834,8 @@ def option_configuration(cfg, pkg_map):
             key, label, typ = items[int(sel) - 1]
             if typ is bool:
                 cfg[key] = not bool(cfg.get(key))
+                if key == "auto_deploy_lua" and not cfg[key]:
+                    cleanup_headless_lua(list(pkg_map.keys()))
             else:
                 val = input(f"Enter new value for {label}: ").strip()
                 if val:
@@ -2819,6 +2856,8 @@ def _background_boot_tasks(cfg, initial_pkgs):
             protect_termux_from_oom()
         if cfg.get("auto_deploy_lua", True):
             verify_and_repair_autoexecute(initial_pkgs, force_rewrite=False, cfg=cfg, force_download=True)
+        else:
+            cleanup_headless_lua(initial_pkgs)
     except Exception:
         pass
 
