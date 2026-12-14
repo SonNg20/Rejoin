@@ -2,37 +2,17 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  XUANTAM REJOIN v4.5 - Ultra-Lightweight Multi-Account Roblox Auto-Rejoin
+  XUANTAM REJOIN v4.6 - Ultra-Lightweight Multi-Account Roblox Auto-Rejoin
   Platform   : Android / Redfinger Cloud Phone (Termux + Root)
   Default    : Pet Simulator 99 (Place ID: 8737899170)
   Telemetry  : 100% Local File Bridge Only (Zero External Server Uploads)
-  Fixes v4.2 :
-    1. Noka Premium & In-App Clone Detection (Noka PREMIUM 1..8+):
-       - Parses /data/system/packages.xml & packages.list + /data/app/ + su 2000 pm.
-       - Inspects base.apk & split_*.apk (libroblox.so, ExtraContent, and binary
-         AndroidManifest.xml UTF-16LE/UTF-8 strings) so clones installed inside
-         the Noka app (without downloading .apk to /Download) are 100% detected
-         while ignoring the Noka installer app itself.
-       - Adds Noka / NokaDelta / app-private Autoexecute & oc_bridge paths.
-    2. Anti-Crash Rejoin & 10-Tab Stability:
-       - Eliminates duplicate intent flooding on slow zygote forks (polls /proc
-         up to 8s after am start instead of firing fallback intents at 1.5s).
-       - Safe FastFlags + deferred Set3dRenderingEnabled(false) after IsLoaded().
-       - Smart Boot-Settle Gate + page cache relief before next tab launch.
-    3. Menu Option 15 - Auto Reset HWID (Discord Luarmor Panel).
-  Fixes v4.5 (Start-Rejoin Single-Launch Gate):
-    4. KHONG BAO_GIO mo 2 tab cung luc:
-       - LaunchCoordinator (single-flight lock): chi 1 tab duoc phep o pha
-         launch/boot tai moi thoi diem, cac tab khac phai xep hang (Queue holding).
-       - Boot-Confirm Gate: tab vua launch phai song sot duoc boot_confirm_sec
-         (mac dinh 14s) thi tab tiep theo moi duoc mo.
-       - Crash 2-strike verify: process phai bien mat that su >= crash_verify_sec
-         (mac dinh 3s) moi bi coi la crash -> khong con bi chong session moi len
-         process dang chet (nguyen nhan chinh cua "mo 2 tab").
-       - New-process verify bang /proc/<pid>/stat starttime + wait_pkg_fully_dead()
-         truoc khi bat intent -> khong bao gio chong intent len process cu.
-       - Strict stagger clamp: sau MOI lan launch thanh cong, TAT CA tab dang
-         xep hang bi day lui it nhat stagger_delay_sec.
+  Fixes v4.6 (Strict Joined-Before-Next Gate):
+    - 1 tab PHAI duoc xac nhan 'Joined' (heartbeat phien moi + world_ready/loaded
+      + khong error prompt) thi tab tiep theo moi duoc phep mo.
+    - Khong mo tab tiep theo khi van con tab truoc do dang Initializing /
+      Loading world / Waiting turn / dang verify crash.
+    - Co timeout chong ket tab (joined_wait_timeout_sec, mac dinh 180s) de khong
+      lam dung ca hang doi neu 1 acc bi treo load.
 ================================================================================
 """
 
@@ -92,32 +72,34 @@ DEFAULT_CONFIG = {
     "check_executor_method": "auto",
     "change_accounts": False,
     "change_accounts_custom": False,
-    "change_acc_face_id": False,        # False by default so changing android_id mid-session doesn't break other tabs
+    "change_acc_face_id": False,
     "change_acc_captcha_lock": True,
     "check_ui_time": 180,
-    "boot_grace_sec": 130,            # Grace period for Roblox + Delta to boot before heartbeat checks
-    "boot_settle_sec": 50,            # Max wait for a booting tab to settle before launching next tab (10-tab safe)
-    "boot_confirm_sec": 14,           # v4.5: launched tab must SURVIVE this long before the next tab may launch
-    "crash_verify_sec": 3,            # v4.5: process must stay gone this long before a crash is confirmed (anti double-tab)            # Max wait for a booting tab to settle before launching next tab (10-tab safe)
-    "noka_auth_wait_sec": 4,          # Wait after LAUNCHER open so Noka verifies real device HWID before deep-link
-    "crash_cooldown_sec": 18,         # Cooldown after a tab exits before relaunching
-    "auto_clear_cache_on_crash": True,# Clear shader/WebView cache when a tab crashes to prevent crash loops
+    "boot_grace_sec": 130,
+    "boot_settle_sec": 50,
+    "boot_confirm_sec": 14,
+    "crash_verify_sec": 3,
+    "strict_joined_gate": True,       # v4.6: bat buoc tab truoc 'Joined' moi mo tab sau
+    "joined_wait_timeout_sec": 180,   # v4.6: max cho 1 tab len 'Joined' truoc khi restart no
+    "noka_auth_wait_sec": 4,
+    "crash_cooldown_sec": 18,
+    "auto_clear_cache_on_crash": True,
     "auto_block": False,
-    "hold_delta_mode": "auto",        # auto | always | off
-    "stagger_delay_sec": 35,          # Minimum stagger interval between launches (prevents RAM/CPU spike)
-    "loop_interval_sec": 5,           # Monitor sleep interval (5s keeps CPU around ~0.13%)
-    "sync_interval_sec": 15,          # Continuous package rescan interval (auto-purge deleted APKs)
-    "autoexec_audit_sec": 12,         # Continuous Autoexecute verification & auto-reimport interval
-    "auto_sync_packages": True,       # Auto-remove uninstalled APKs & auto-add newly installed clones
-    "ram_pause_threshold": 90.0,      # Pause NEW tab launches if system RAM >= 90% (never kills running tabs)
-    "ram_kill_threshold": 96.0,       # High safety ceiling for cache relief only (never kills running tabs)
-    "heartbeat_timeout_sec": 105,     # Restart frozen tab ONLY after session heartbeat stops > 105s
-    "auto_deploy_lua": True,          # Auto-inject Headless RAM/CPU + Local Bridge Lua into Delta
-    "mask_usernames": True,           # True = ***hps1 style as in UI, False = full username
-    "auto_reset_hwid": False,         # Option 15: Auto click Discord Reset HWID on rejoin & crash recovery
-    "discord_token": "",              # Option 15: Discord account token
+    "hold_delta_mode": "auto",
+    "stagger_delay_sec": 35,
+    "loop_interval_sec": 5,
+    "sync_interval_sec": 15,
+    "autoexec_audit_sec": 12,
+    "auto_sync_packages": True,
+    "ram_pause_threshold": 90.0,
+    "ram_kill_threshold": 96.0,
+    "heartbeat_timeout_sec": 105,
+    "auto_deploy_lua": True,
+    "mask_usernames": True,
+    "auto_reset_hwid": False,
+    "discord_token": "",
     "discord_hwid_url": DEFAULT_DISCORD_HWID_URL,
-    "hwid_reset_cooldown_sec": 60,    # Minimum gap between Discord HWID reset requests
+    "hwid_reset_cooldown_sec": 60,
     "blocked_accounts": [],
     "used_cookies": []
 }
@@ -146,7 +128,7 @@ ASCII_BANNER = f"""{C_BOLD}{C_BLUE}
 # EMBEDDED LUA AUTOEXECUTE SUITE (CRASH-SAFE LOW-RAM PS99 HEADLESS + BRIDGE)
 # ==============================================================================
 LUA_HEADLESS_RAM = r"""--!optimize 2
--- Managed by XUANTAM REJOIN v4.4: Crash-Safe Multi-Tab Headless (Zero-Thrash RAM + 5 FPS Idle)
+-- Managed by XUANTAM REJOIN v4.6: Crash-Safe Multi-Tab Headless (Zero-Thrash RAM + 5 FPS Idle)
 local HEADLESS_CFG_SIG = "xuantam_v91_safe_10tab_8_5"
 if getgenv and getgenv().__XUANTAM_HEADLESS_SIG == HEADLESS_CFG_SIG and getgenv().__XUANTAM_HEADLESS_ACTIVE then return end
 local HEADLESS_RUN_ID = 0
@@ -221,7 +203,6 @@ local function currentFpsCap()
     return IDLE_FPS_CAP
 end
 
--- Safe FastFlags only: avoids swapchain/surface resize crashes when switching between 10 tabs
 local FAST_FLAGS = {
     {"DFIntTextureCompositorActiveJobs", "TextureCompositorActiveJobs", "1"},
     {"DFIntPerformanceControlTextureQualityBestUtility", "PerformanceControlTextureQualityBestUtility", "-1"},
@@ -570,8 +551,8 @@ task.spawn(function()
 end)
 """
 
-LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v4.4: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
-local BRIDGE_VER = 15
+LUA_CONSOLE_BRIDGE = r"""-- Managed by XUANTAM REJOIN v4.6: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
+local BRIDGE_VER = 16
 if getgenv and getgenv().__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
 if getgenv then
     getgenv().__XUANTAM_CONSOLE_BRIDGE = true
@@ -667,6 +648,8 @@ task.spawn(function()
                 local lib = ReplicatedStorage and ReplicatedStorage:FindFirstChild("Library")
                 if lib and lib:GetAttribute("IsLoaded") == true and lp:GetAttribute("__LOADED") == true then
                     worldReady = true
+                elseif lp.Character ~= nil and (tonumber(game.PlaceId) or 0) > 0 then
+                    worldReady = true
                 else
                     worldReady = false
                 end
@@ -700,13 +683,13 @@ task.spawn(function()
 
     pcall(writeHb)
     while getgenv and getgenv().__XUANTAM_CONSOLE_BRIDGE_VER == BRIDGE_VER do
-        task.wait(8.0)
+        task.wait(5.0)
         pcall(writeHb)
     end
 end)
 """
 
-LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v4.4: High-Contrast Account Name Overlay
+LUA_TABNAME = r"""-- Managed by XUANTAM REJOIN v4.6: High-Contrast Account Name Overlay
 if getgenv and getgenv().__XUANTAM_TAB_OVERLAY then return end
 if getgenv then getgenv().__XUANTAM_TAB_OVERLAY = true end
 
@@ -1142,7 +1125,6 @@ def load_json(path, default):
 
 
 class _CRLFStreamWrapper:
-    """Ensures every newline written to a TTY emits \r\n even if Android su clears ONLCR."""
     def __init__(self, stream):
         self._stream = stream
 
@@ -1167,7 +1149,6 @@ class _CRLFStreamWrapper:
 
 
 def restore_tty_mode():
-    """Restores OPOST|ONLCR and ICANON|ECHO on Termux PTY after su / Android binaries."""
     if termios is None:
         return
     for stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -1226,7 +1207,6 @@ def is_root():
 
 
 def protect_termux_from_oom():
-    """Prevents Android LMKD & Phantom Process Killer from crashing Termux & this tool."""
     if not is_root():
         return
     for pid_str in [str(os.getpid()), str(os.getppid())]:
@@ -1261,7 +1241,6 @@ def protect_termux_from_oom():
 
 
 def shield_running_roblox_pids(pids_dict):
-    """Lowers oom_score_adj on already-running Roblox tabs so Android LMKD doesn't kill Tab 1 when Tab 8 launches."""
     if not is_root() or not pids_dict:
         return
     for _, pid in pids_dict.items():
@@ -1273,7 +1252,6 @@ def shield_running_roblox_pids(pids_dict):
 
 
 def relieve_system_memory():
-    """Safely drops Linux page/dentry caches under high RAM pressure without killing apps."""
     if not is_root():
         return
     try:
@@ -1285,7 +1263,6 @@ def relieve_system_memory():
 
 
 def clear_package_transient_cache(pkg):
-    """Clears volatile shader/GPU/WebView caches of a crashed package so it doesn't crash-loop on relaunch."""
     data_dir = get_pkg_data_dir(pkg)
     for sub in [
         "cache",
@@ -1340,7 +1317,6 @@ _CACHED_BRIDGE_TS = 0.0
 
 
 def _discover_autoexecute_dirs(known_pkgs=None):
-    """Finds EVERY possible executor Autoexecute/autoexec folder on shared & app-private storage (Delta + Noka)."""
     found = []
 
     def _add(path):
@@ -1488,7 +1464,6 @@ def deploy_lua_scripts(known_pkgs=None):
 
 
 def read_all_heartbeats(known_pkgs=None):
-    """Targeted O(1) heartbeat reader across shared & app-private Workspace/oc_bridge (Delta + Noka)."""
     global _CACHED_BRIDGE_ROOTS, _CACHED_BRIDGE_TS
     now = time.time()
 
@@ -1565,7 +1540,6 @@ SYSTEM_PKG_PREFIXES = (
     "com.opera.", "com.UCMobile", "com.vng.", "com.zing.", "com.garena."
 )
 
-# Binary AndroidManifest.xml UTF-16LE and UTF-8 signatures unique to Roblox client APKs
 _ROBLOX_MANIFEST_SIGS = (
     b"com.roblox.client",
     b"ActivityProtocolLaunch",
@@ -1616,7 +1590,6 @@ def get_pkg_user_id(pkg):
 
 
 def _read_packages_xml_codepaths():
-    """Parses /data/system/packages.xml (if plaintext XML) to map pkg -> codePath directly."""
     mapping = {}
     xml_path = "/data/system/packages.xml"
     if not os.path.isfile(xml_path):
@@ -1624,7 +1597,7 @@ def _read_packages_xml_codepaths():
     try:
         with open(xml_path, "rb") as f:
             head = f.read(16)
-            if head.startswith(b"ABX"):  # Android 12+ binary XML
+            if head.startswith(b"ABX"):
                 return mapping
             f.seek(0)
             txt = f.read().decode("utf-8", errors="ignore")
@@ -1640,7 +1613,6 @@ def _read_packages_xml_codepaths():
 
 
 def _index_data_app_dirs():
-    """Scans /data/app/ (both Android 10 flat and Android 11+ /data/app/~~hash/pkg-hash) to map pkg -> dir."""
     idx = {}
     for pattern in ("/data/app/*", "/data/app/*/*"):
         for d in glob.glob(pattern):
@@ -1659,11 +1631,6 @@ _APK_ENGINE_CACHE = {}
 
 
 def _apk_has_roblox_engine(apk_or_dir):
-    """
-    Inspects base.apk, split_*.apk, lib/*/, assets/ExtraContent, and AndroidManifest.xml
-    so in-app Noka clones (Noka PREMIUM 1..8) are detected even when split APKs or
-    custom package names are used, while excluding the Noka installer app itself.
-    """
     if not apk_or_dir:
         return False
     check_dirs = []
@@ -1779,7 +1746,6 @@ def is_package_actually_installed(pkg, live_installed_set=None):
 
 
 def get_installed_roblox_packages():
-    """Detects official Roblox and ALL live installed clones (including Noka PREMIUM 1..8+ installed inside Noka)."""
     ensure_system_path()
     pkgs = set()
     pkg_apk_map = _read_packages_xml_codepaths()
@@ -1899,7 +1865,6 @@ def sync_package_map(cfg, pkg_map, allow_auto_add=True):
 
 
 def get_running_pids(known_pkgs=None):
-    """Detects live Roblox processes safely without confusing Android WebView/service helpers."""
     running = {}
     known_set = set(known_pkgs) if known_pkgs else set()
     try:
@@ -1926,7 +1891,6 @@ def get_running_pids(known_pkgs=None):
 
 
 def _wait_for_pkg_pid(pkg, timeout_sec=8.0):
-    """Polls /proc for up to timeout_sec so slow zygote forks don't get flooded with duplicate intents."""
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         if pkg in get_running_pids([pkg]):
@@ -2041,7 +2005,6 @@ def _read_build_prop_model():
 
 
 def get_device_hw_info():
-    """Reads device model & Settings.Secure.ANDROID_ID directly from XML/props in <0.1ms (no slow Java VM)."""
     dev_name = _read_build_prop_model()
     aid = ""
     for xml_sec in ["/data/system/users/0/settings_secure.xml"] + sorted(glob.glob("/data/system/users/*/settings_secure.xml")):
@@ -2077,12 +2040,10 @@ def _resolve_launcher_component(pkg, user_id="0"):
     return ""
 
 
-
 # ==============================================================================
-# v4.5 SINGLE-LAUNCH GUARD: PID STARTTIME TRACKING + FULLY-DEAD WAIT + COORDINATOR
+# v4.6 SINGLE-LAUNCH & STRICT JOINED-FIRST GATE
 # ==============================================================================
 def get_pkg_pid_starttime(pkg):
-    """Returns (pid, starttime_jiffies) of pkg's BASE process, or (None, None)."""
     try:
         for pid_str in os.listdir("/proc"):
             if not pid_str.isdigit():
@@ -2094,7 +2055,7 @@ def get_pkg_pid_starttime(pkg):
                     continue
                 with open(f"/proc/{pid_str}/stat", "r") as f:
                     fields = f.read().rsplit(")", 1)[1].split()
-                return int(pid_str), int(fields[19])  # starttime field
+                return int(pid_str), int(fields[19])
             except Exception:
                 continue
     except Exception:
@@ -2103,7 +2064,6 @@ def get_pkg_pid_starttime(pkg):
 
 
 def wait_pkg_fully_dead(pkg, timeout_sec=6.0):
-    """Polls until NO process of pkg remains, so a relaunch never stacks onto a dying one."""
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         if get_pkg_pid_starttime(pkg)[0] is None:
@@ -2114,20 +2074,18 @@ def wait_pkg_fully_dead(pkg, timeout_sec=6.0):
 
 class LaunchCoordinator:
     """
-    v4.5 SINGLE-FLIGHT LAUNCH GATE - structurally impossible to open 2 tabs at once:
-      - begin_launch()/end_launch(): exclusive launch slot, only 1 tab can be inside
-        the launch call at any moment (belt & suspenders on top of the serial loop).
-      - booting_pkg(): the tab currently HOLDING the boot gate. The gate is held from
-        launch until the process is confirmed (world_ready / boot_confirmed) or the
-        boot window expires. A tab that is exiting (pid just vanished) still holds the
-        gate until its crash is verified, so the next tab never launches while the
-        previous process is still dying.
+    v4.6 SINGLE-FLIGHT + STRICT JOINED GATE:
+      - Chi 1 tab duoc o trong pha launch tai 1 thoi diem.
+      - Khi strict_joined_gate=True: neu co bat ky tab nao dang trong phien
+        launch (was_running va chua session_world_ready, hoac dang cho verify
+        crash), gate van khoa cho den khi tab do duoc xac nhan 'Joined'.
     """
 
-    def __init__(self, boot_confirm_sec=14.0):
+    def __init__(self, boot_confirm_sec=14.0, strict_joined_gate=True):
         self._lock = threading.Lock()
         self._active_pkg = None
         self.boot_confirm_sec = max(8.0, float(boot_confirm_sec))
+        self.strict_joined_gate = bool(strict_joined_gate)
 
     def begin_launch(self, pkg):
         with self._lock:
@@ -2145,41 +2103,42 @@ class LaunchCoordinator:
         with self._lock:
             return self._active_pkg is not None
 
-    def booting_pkg(self, state, pids, now, boot_settle_sec):
-        """Name of the tab holding the boot gate, or None (gate is free)."""
+    def blocking_pkg(self, state, pids, now, boot_settle_sec, joined_wait_timeout_sec=180.0):
+        """Returns name of a tab that must reach 'Joined' (or settle) before another tab opens."""
         gate_sec = max(float(boot_settle_sec), self.boot_confirm_sec)
+        max_wait = max(float(gate_sec), float(joined_wait_timeout_sec))
         for p, st in state.items():
             if not st.get("was_running"):
+                if float(st.get("pid_missing_since", 0.0)) > 0.0:
+                    return p
                 continue
             launched_at = float(st.get("launched_at", 0.0))
             if launched_at <= 0.0:
                 continue
-            if st.get("session_world_ready") or st.get("boot_confirmed"):
+            if st.get("session_world_ready"):
                 continue
-            if (now - launched_at) >= gate_sec:
-                continue
-            if p in pids:
-                return p
-            # Process just vanished but crash is not verified yet -> still holds gate
-            if float(st.get("pid_missing_since", 0.0)) > 0.0:
-                return p
+            elapsed = now - launched_at
+            if self.strict_joined_gate:
+                if p in pids and elapsed < max_wait:
+                    return p
+                if float(st.get("pid_missing_since", 0.0)) > 0.0:
+                    return p
+            else:
+                if st.get("boot_confirmed") or elapsed >= gate_sec:
+                    continue
+                if p in pids or float(st.get("pid_missing_since", 0.0)) > 0.0:
+                    return p
         return None
 
+
 def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, noka_auth_wait=4.0):
-    """
-    Opens the package's real LAUNCHER activity first so Noka/Delta initializes with the
-    device's genuine ANDROID_ID HWID and completes noka.live verification, then sends
-    the roblox://placeId=... deep-link to join the game directly.
-    v4.5: verifies a GENUINELY NEW process (starttime) and never stacks intents onto
-    a still-alive session, so a single call can never create a duplicate tab.
-    """
     ensure_system_path()
     if not is_package_actually_installed(pkg):
         return False
 
     pre_pid, _pre_start = get_pkg_pid_starttime(pkg)
     if pre_pid is not None:
-        return True  # already running - never stack a second instance
+        return True
 
     user_id = get_pkg_user_id(pkg)
 
@@ -2200,7 +2159,6 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, n
         "-f", "0x20000000"
     ]
 
-    # Step 1: Open real LAUNCHER entry activity so Noka verifies device HWID with noka.live
     comp = _resolve_launcher_component(pkg, user_id)
     launched_main = False
     if comp:
@@ -2219,12 +2177,10 @@ def launch_roblox_package(pkg, launch_uri, bypass=False, change_face_id=False, n
         launched_main = _wait_for_pkg_pid(pkg, timeout_sec=6.0)
 
     if launched_main or get_pkg_pid_starttime(pkg)[0] is not None:
-        # Allow Noka native library time to read genuine ANDROID_ID & pass whitelist verification
         time.sleep(max(1.5, float(noka_auth_wait)))
         run_cmd(deeplink_cmd, timeout=10)
         return True
 
-    # Step 2: Fallback direct protocol intent if launcher component was unavailable
     cmd1 = [
         am_bin, "start",
         "--user", user_id,
@@ -2386,7 +2342,7 @@ def print_header(cfg, cpu_pct=None, ram_pct=None):
         print(ASCII_BANNER)
     else:
         w_box = max(36, cols - 2)
-        title = "⚡ XUANTAM REJOIN v4.5 ⚡"
+        title = "⚡ XUANTAM REJOIN v4.6 ⚡"
         print(f"{C_BOLD}{C_BLUE}╔{'═'*w_box}╗{C_RESET}")
         print(f"{C_BOLD}{C_BLUE}║{C_CYAN}{title:^{w_box}}{C_BLUE}║{C_RESET}")
         print(f"{C_BOLD}{C_BLUE}╚{'═'*w_box}╝{C_RESET}")
@@ -2459,18 +2415,25 @@ def print_menu(cfg):
     row(14, "Exit", C_RED)
     row(15, "🔑 Auto Reset HWID (Discord + Token)", C_CYAN)
     print(bot)
-    footer = f"Game: PS99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | Noka + 10-Tab Guard"
+    footer = f"Game: PS99 ({cfg.get('default_place_id', PS99_PLACE_ID)}) | Joined-First Gate"
     print(f"{C_DIM}{_fit(footer, cols - 1)}{C_RESET}")
 
 
 # ==============================================================================
-# AUTO REJOIN ENGINE (ZERO-COLLISION + 10-TAB BOOT SETTLE + AUTO HWID RESET)
+# AUTO REJOIN ENGINE (STRICT 1-TAB-JOINED-BEFORE-NEXT + AUTO HWID RESET)
 # ==============================================================================
-def _make_initial_tab_state(now, idx, stagger):
+def _make_initial_tab_state(now, idx, stagger, strict_joined_gate=True):
+    if strict_joined_gate:
+        init_status = "Initializing" if idx == 0 else "Queued (waiting prev Joined)..."
+        init_next_at = now if idx == 0 else now + 999999.0
+    else:
+        init_status = "Initializing" if idx == 0 else f"Waiting turn to launch ({idx * stagger}s)..."
+        init_next_at = now + (idx * stagger)
+
     return {
-        "status": "Initializing" if idx == 0 else f"Waiting turn to launch ({idx * stagger}s)...",
+        "status": init_status,
         "color": C_YELLOW,
-        "next_launch_at": now + (idx * stagger),
+        "next_launch_at": init_next_at,
         "launched_at": 0.0,
         "last_force_kill": now,
         "was_running": False,
@@ -2481,11 +2444,33 @@ def _make_initial_tab_state(now, idx, stagger):
         "launch_fail_count": 0,
         "crash_timestamps": [],
         "no_hb_warned": False,
-        # ---- v4.5 single-launch gate fields ----
-        "pid_missing_since": 0.0,      # 2-strike crash verification timestamp
-        "launch_pid_starttime": 0,     # /proc starttime of the process we launched (anti pid-reuse)
-        "boot_confirmed": False,       # True once the launched process survived boot_confirm_sec
+        "pid_missing_since": 0.0,
+        "launch_pid_starttime": 0,
+        "boot_confirmed": False,
+        "stuck_restarted": False,
     }
+
+
+def _has_earlier_unjoined_tab(pkg_list, current_pkg, state, pids, strict_joined_gate):
+    """
+    When strict_joined_gate is True, no tab later in the queue may open while an
+    earlier tab has not yet reached 'Joined' (or is still running/queued to join).
+    """
+    if not strict_joined_gate:
+        return None
+    for other_p in pkg_list:
+        if other_p == current_pkg:
+            break
+        st_o = state.get(other_p)
+        if not st_o:
+            continue
+        if st_o.get("status") == "Blocked":
+            continue
+        if not st_o.get("session_world_ready"):
+            return other_p
+        if other_p not in pids:
+            return other_p
+    return None
 
 
 def run_auto_rejoin(cfg, pkg_map, bypass=False):
@@ -2507,7 +2492,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     if cfg.get("auto_deploy_lua", True):
         dirs_ok, rep_init, ok_init = verify_and_repair_autoexecute(list(pkg_map.keys()), force_rewrite=True)
 
-    print(f"{C_WHITE}Opening all packages to refresh login files...{C_RESET}")
+    print(f"{C_WHITE}Starting sequential Joined-gated auto rejoin...{C_RESET}")
     time.sleep(0.5)
 
     mon = SystemMonitor()
@@ -2517,6 +2502,8 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     state = {}
     now = time.time()
     stagger = max(12, int(cfg.get("stagger_delay_sec", 35)))
+    strict_joined_gate = bool(cfg.get("strict_joined_gate", True))
+    joined_wait_timeout_sec = max(60.0, float(cfg.get("joined_wait_timeout_sec", 180)))
 
     for idx, p in enumerate(pkg_list):
         uname, uid = extract_account_info(p)
@@ -2524,14 +2511,14 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
             pkg_map[p]["username"] = uname
         if uid:
             pkg_map[p]["user_id"] = uid
-        state[p] = _make_initial_tab_state(now, idx, stagger)
+        state[p] = _make_initial_tab_state(now, idx, stagger, strict_joined_gate=strict_joined_gate)
 
     logs = [
         "Pre-checking captcha for all accounts...",
         "Starting captcha thread...",
         "[captcha] No valid solver URLs configured - third-party sending disabled.",
         f"Hold Delta Mode: {cfg.get('hold_delta_mode', 'auto')}",
-        f"[Gate] Single-Launch active: boot-confirm {int(cfg.get('boot_confirm_sec', 14))}s, crash-verify {int(cfg.get('crash_verify_sec', 3))}s.",
+        f"[Gate] Strict Joined Gate: {'ON' if strict_joined_gate else 'OFF'} (timeout {int(joined_wait_timeout_sec)}s).",
     ]
     if cfg.get("auto_deploy_lua", True):
         logs.append(f"[Autoexec] Verified {dirs_ok} folder(s) ({rep_init + ok_init} Lua files ready).")
@@ -2572,15 +2559,19 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     crash_verify_sec = max(2.0, float(cfg.get("crash_verify_sec", 3)))
     blocked_set = set(cfg.get("blocked_accounts", []))
 
-    # v4.5 SINGLE-FLIGHT COORDINATOR: structurally impossible to launch 2 tabs at once
-    coordinator = LaunchCoordinator(boot_confirm_sec=float(cfg.get("boot_confirm_sec", 14)))
+    coordinator = LaunchCoordinator(
+        boot_confirm_sec=float(cfg.get("boot_confirm_sec", 14)),
+        strict_joined_gate=strict_joined_gate,
+    )
 
     last_sync_at = now
     last_autoexec_audit_at = now
     last_cache_drop_at = 0.0
 
     def _gate_holder(pids_snapshot):
-        return coordinator.booting_pkg(state, pids_snapshot, time.time(), boot_settle_sec)
+        return coordinator.blocking_pkg(
+            state, pids_snapshot, time.time(), boot_settle_sec, joined_wait_timeout_sec
+        )
 
     try:
         while running:
@@ -2604,8 +2595,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         pkg_map[ap]["username"] = uname
                     if uid:
                         pkg_map[ap]["user_id"] = uid
-                    state[ap] = _make_initial_tab_state(now, 0, stagger)
-                    # v4.5: a newly detected app never jumps the launch queue
+                    state[ap] = _make_initial_tab_state(now, 99, stagger, strict_joined_gate=strict_joined_gate)
                     state[ap]["next_launch_at"] = time.time() + stagger
                     if cfg.get("auto_deploy_lua", True):
                         verify_and_repair_autoexecute([ap], force_rewrite=True)
@@ -2623,7 +2613,6 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 relieve_system_memory()
                 last_cache_drop_at = now
 
-            # v4.5: set when a tab was force-stopped this tick -> no launch behind it
             tick_gate_block = None
 
             for p in pkg_list:
@@ -2678,10 +2667,8 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
                 if not pid:
                     st["boot_confirmed"] = False
+                    st["session_world_ready"] = False
                     if st["was_running"]:
-                        # v4.5 2-STRIKE CRASH VERIFY: only declare "crashed" after the
-                        # process stays gone for crash_verify_sec, so a slow-dying process
-                        # is never declared dead -> relaunched on top (old double-tab bug).
                         if st["pid_missing_since"] == 0.0:
                             st["pid_missing_since"] = now
                             st["status"] = "Process exited - verifying..."
@@ -2714,8 +2701,14 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         hwid_worker.request_reset(f"Crash recovery: {p}")
                         continue
 
-                    # --- not running: waiting for turn, or launch attempt ---
-                    if now < st["next_launch_at"]:
+                    # --- not running: check strict joined gate first ---
+                    earlier_unjoined = _has_earlier_unjoined_tab(pkg_list, p, state, pids, strict_joined_gate)
+                    if earlier_unjoined:
+                        st["status"] = f"Wait {earlier_unjoined[:10]} Joined..."
+                        st["color"] = C_YELLOW
+                        continue
+
+                    if not strict_joined_gate and now < st["next_launch_at"]:
                         rem = int(st["next_launch_at"] - now)
                         if st["launch_fail_count"] > 0:
                             st["status"] = f"Launch failed - Retry ({rem}s)..."
@@ -2724,14 +2717,17 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         else:
                             st["status"] = f"Waiting turn to launch ({rem}s)..."
                         st["color"] = C_YELLOW
+                    elif strict_joined_gate and st["launch_fail_count"] > 0 and now < st["next_launch_at"]:
+                        rem = int(st["next_launch_at"] - now)
+                        st["status"] = f"Launch failed - Retry ({rem}s)..."
+                        st["color"] = C_YELLOW
                     else:
-                        # ================= v4.5 SINGLE-LAUNCH GATE =================
                         holder = tick_gate_block or _gate_holder(pids)
                         if coordinator.any_launch_in_flight():
                             st["status"] = "Queue holding (launch in progress)..."
                             st["color"] = C_YELLOW
                         elif holder:
-                            st["status"] = f"Queue holding ({holder} in boot gate)..."
+                            st["status"] = f"Wait {holder[:10]} Joined..."
                             st["color"] = C_YELLOW
                         elif mon.sys_ram_pct >= ram_pause:
                             if (now - last_cache_drop_at) > 25:
@@ -2763,7 +2759,6 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 continue
 
                             try:
-                                # v4.5: make sure the previous session is 100% gone first
                                 wait_pkg_fully_dead(p, 5.0)
                                 _pre_pid, _pre_start = get_pkg_pid_starttime(p)
                                 launched_ok = launch_roblox_package(
@@ -2789,19 +2784,18 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 st["no_hb_warned"] = False
                                 st["pid_missing_since"] = 0.0
                                 st["boot_confirmed"] = False
+                                st["stuck_restarted"] = False
                                 st["launch_pid_starttime"] = int(_post_start or 0)
+                                add_log(f"[Gate] Launched {p} -> waiting 'Joined' before next tab.")
                                 hwid_worker.request_reset(
                                     f"Post-crash rejoin: {p}" if is_crash_rejoin else f"Rejoin launch: {p}"
                                 )
-                                # v4.5 STRICT STAGGER: EVERY waiting tab is pushed behind
-                                # this launch -> launches can never bunch up again.
-                                for other_p in pkg_list:
-                                    if other_p != p and other_p not in pids:
-                                        state[other_p]["next_launch_at"] = max(
-                                            state[other_p]["next_launch_at"], now_after + stagger
-                                        )
-                                if _pre_pid is not None and _pre_start == _post_start:
-                                    add_log(f"[Gate] {p}: kept existing process (no duplicate session).")
+                                if not strict_joined_gate:
+                                    for other_p in pkg_list:
+                                        if other_p != p and other_p not in pids:
+                                            state[other_p]["next_launch_at"] = max(
+                                                state[other_p]["next_launch_at"], now_after + stagger
+                                            )
                             else:
                                 st["launch_fail_count"] += 1
                                 backoff = min(60, 15 * st["launch_fail_count"])
@@ -2809,7 +2803,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                                 st["status"] = f"Launch failed - Retry ({backoff}s)..."
                                 st["color"] = C_RED
                                 last_sync_at = 0.0
-                                add_log(f"[Warn] {p} failed to open (skipping {backoff}s, other tabs unaffected).")
+                                add_log(f"[Warn] {p} failed to open (retry in {backoff}s).")
                     continue
 
                 # ================= RUNNING =================
@@ -2818,29 +2812,21 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 if st["launched_at"] == 0.0:
                     st["launched_at"] = now
 
-                # v4.5: process silently replaced (starttime changed) -> treat as fresh boot
                 if cur_start and st["launch_pid_starttime"] and cur_start != st["launch_pid_starttime"]:
                     st["launch_pid_starttime"] = cur_start
                     st["launched_at"] = now
                     st["boot_confirmed"] = False
                     st["session_hb_seen"] = False
                     st["session_world_ready"] = False
-
-                # v4.5 BOOT CONFIRM: process survived the early-crash window -> release gate
-                if not st["boot_confirmed"]:
-                    start_match = (st["launch_pid_starttime"] == 0) or (cur_start == st["launch_pid_starttime"])
-                    if start_match and ((now - st["launched_at"]) >= coordinator.boot_confirm_sec):
-                        st["boot_confirmed"] = True
-                        add_log(f"[Gate] {p} boot-confirmed -> next tab may launch.")
+                    st["stuck_restarted"] = False
 
                 uptime = now - st["launched_at"]
+                if not st["boot_confirmed"] and uptime >= coordinator.boot_confirm_sec:
+                    st["boot_confirmed"] = True
+
                 hb_ts = int(hb.get("ts", 0)) if hb else 0
                 is_fresh_session_hb = bool(hb and hb_ts >= int(st["launched_at"] - 3))
                 hb_age = (now - hb_ts) if is_fresh_session_hb else 999999
-
-                if not st["boot_confirmed"] and uptime < max(boot_settle_sec, coordinator.boot_confirm_sec):
-                    st["status"] = f"Boot-confirm {int(uptime)}s..."
-                    st["color"] = C_YELLOW
 
                 if is_fresh_session_hb and hb_age <= hb_timeout:
                     st["session_hb_seen"] = True
@@ -2850,10 +2836,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
                     if hb.get("error_prompt") or hb.get("error_code"):
                         ecode = str(hb.get("error_code") or "Disconnect")
-                        if _gate_holder(pids):
-                            st["status"] = f"DC ({ecode}) - Waiting turn..."
-                            st["color"] = C_YELLOW
-                            continue
+                        st["session_world_ready"] = False
                         if ecode in ("267", "273") and cfg.get("change_accounts"):
                             new_ck = pull_next_unused_cookie(cfg)
                             if new_ck:
@@ -2862,7 +2845,6 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         force_stop_package(p)
                         st["was_running"] = False
                         st["session_hb_seen"] = False
-                        st["session_world_ready"] = False
                         st["boot_confirmed"] = False
                         st["launch_pid_starttime"] = 0
                         st["pid_missing_since"] = now
@@ -2876,24 +2858,23 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         continue
 
                     if hb.get("world_ready") or hb.get("game_loaded"):
-                        st["session_world_ready"] = True
-                        st["boot_confirmed"] = True
+                        if not st["session_world_ready"]:
+                            st["session_world_ready"] = True
+                            st["boot_confirmed"] = True
+                            add_log(f"[Joined ✓] {p} confirmed Joined -> next tab unlocked.")
                         st["status"] = "Joined"
                         st["color"] = C_GREEN
                     else:
-                        st["status"] = "Loading world..."
+                        st["session_world_ready"] = False
+                        st["status"] = f"Loading world ({int(uptime)}s)..."
                         st["color"] = C_YELLOW
                 else:
+                    st["session_world_ready"] = False
                     if st["session_hb_seen"] and hb_age > hb_timeout:
-                        if _gate_holder(pids):
-                            st["status"] = "Frozen - Waiting turn..."
-                            st["color"] = C_YELLOW
-                            continue
                         add_log(f"[Freeze] {p} heartbeat froze > {hb_timeout}s -> restarting cleanly.")
                         force_stop_package(p)
                         st["was_running"] = False
                         st["session_hb_seen"] = False
-                        st["session_world_ready"] = False
                         st["boot_confirmed"] = False
                         st["launch_pid_starttime"] = 0
                         st["pid_missing_since"] = now
@@ -2904,6 +2885,23 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         st["color"] = C_YELLOW
                         tick_gate_block = p
                         hwid_worker.request_reset(f"Frozen restart: {p}")
+                    elif strict_joined_gate and uptime >= joined_wait_timeout_sec and not st["stuck_restarted"]:
+                        st["stuck_restarted"] = True
+                        if cfg.get("auto_deploy_lua", True):
+                            verify_and_repair_autoexecute([p], force_rewrite=True)
+                        add_log(f"[Gate Timeout] {p} not Joined in {int(joined_wait_timeout_sec)}s -> restarting tab.")
+                        force_stop_package(p)
+                        st["was_running"] = False
+                        st["session_hb_seen"] = False
+                        st["boot_confirmed"] = False
+                        st["launch_pid_starttime"] = 0
+                        st["pid_missing_since"] = now
+                        st["last_seen_hb_ts"] = 0
+                        st["launched_at"] = 0.0
+                        st["next_launch_at"] = now + crash_cooldown_sec
+                        st["status"] = f"Stuck timeout - Retry ({crash_cooldown_sec}s)..."
+                        st["color"] = C_YELLOW
+                        tick_gate_block = p
                     elif uptime <= max(boot_grace_sec, check_ui_time):
                         st["status"] = f"Initializing ({int(uptime)}s)..."
                         st["color"] = C_YELLOW
@@ -2912,13 +2910,12 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                             verify_and_repair_autoexecute([p], force_rewrite=True)
 
                         st["timeout_strikes"] += 1
-                        if st["timeout_strikes"] == 1 and not _gate_holder(pids):
+                        if st["timeout_strikes"] == 1:
                             ident = uid if uid else p
                             add_log(f"Executor did not load within {check_ui_time}s for {ident} -> re-imported Lua & restarting once.")
                             force_stop_package(p)
                             st["was_running"] = False
                             st["session_hb_seen"] = False
-                            st["session_world_ready"] = False
                             st["boot_confirmed"] = False
                             st["launch_pid_starttime"] = 0
                             st["pid_missing_since"] = now
@@ -2965,7 +2962,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
             with log_lock:
                 recent_logs = list(logs[-10:])
             for line in recent_logs:
-                color = C_YELLOW if ("did not load" in line or "captcha" in line or "[Warn]" in line or "[HWID !]" in line) else C_CYAN
+                color = C_YELLOW if ("did not load" in line or "captcha" in line or "[Warn]" in line or "[HWID !]" in line or "Timeout" in line) else C_CYAN
                 print(f"{color}{line}{C_RESET}")
 
             for _ in range(loop_sleep * 2):
@@ -3306,6 +3303,8 @@ def option_configuration(cfg):
         print(f"\n{C_YELLOW}⚙ Configuration{C_RESET}")
         items = [
             ("default_place_id", "Default Place ID (Pet Sim 99)", str),
+            ("strict_joined_gate", "Require prev tab Joined before next tab", bool),
+            ("joined_wait_timeout_sec", "Max wait for Joined before retry (sec)", int),
             ("check_ui_time", "Check UI time (sec)", int),
             ("boot_grace_sec", "Boot grace time before freeze check (sec)", int),
             ("boot_settle_sec", "10-Tab boot settle wait per tab (sec)", int),
@@ -3352,7 +3351,6 @@ def option_configuration(cfg):
 
 
 def option_auto_reset_hwid(cfg):
-    """Option 15: Configure Discord Token, Luarmor Panel Message Link & Auto Reset HWID."""
     while True:
         clear_screen()
         print_header(cfg)
