@@ -1,18 +1,15 @@
 --!optimize 2
 -- Managed by One-Click Rejoin: Peak Headless v8.3 (Zero-Thrash RAM-First + Budgeted Queue Strip + Telemetry Bridge)
-local HEADLESS_CFG_SIG = "v83_true_12_8_192_opt118"
+local HEADLESS_CFG_SIG = "v83_true_10_5_192_opt118"
 if getgenv and getgenv().__ONECLICK_HEADLESS_SIG == HEADLESS_CFG_SIG and getgenv().__ONECLICK_HEADLESS_ACTIVE then return end
 local HEADLESS_RUN_ID = 0
 if getgenv then
-    -- Safe live signature upgrade: never call :Enable() on cached connection userdata (prevents native SIGSEGV on freed remotes in Delta)
-    -- Newly-whitelisted scripts & RunService connections are selectively restored below via live Instance/getconnections queries.
     getgenv().__ONECLICK_DISABLED_RCONNS = {}
     getgenv().__ONECLICK_HEADLESS_RAM = true
     getgenv().__ONECLICK_HEADLESS_ACTIVE = true
     getgenv().__ONECLICK_HEADLESS_SIG = HEADLESS_CFG_SIG
     getgenv().__ONECLICK_HEADLESS_RUN = (tonumber(getgenv().__ONECLICK_HEADLESS_RUN) or 0) + 1
     HEADLESS_RUN_ID = getgenv().__ONECLICK_HEADLESS_RUN
-    -- Clean stop toggle: getgenv().DuckkyOptiStop() disconnects all optimizer listeners, re-enables 3D/GUIs/scripts and restores setfpscap
     getgenv().DuckkyOptiStop = function(restoreFps)
         local g = getgenv()
         g.__ONECLICK_HEADLESS_ACTIVE = false
@@ -110,7 +107,7 @@ local function isCurrentRun()
 end
 
 local DISABLE_3D_RENDER = true
-local TARGET_FPS_CAP = 12
+local TARGET_FPS_CAP = 10
 -- Dynamic FPS: full cap while booting / Delta key / teleport settle, idle cap once the tab is steady in-game
 local IDLE_FPS_CAP = 8
 local GOVERNOR_BOOT_CLOCK = os.clock()
