@@ -1,3 +1,4 @@
+wait(15)
 --!optimize 2
 -- Managed by One-Click Rejoin: Peak Headless v8.3 (Zero-Thrash RAM-First + Budgeted Queue Strip + Telemetry Bridge)
 local HEADLESS_CFG_SIG = "v83_true_10_5_192_opt118"
