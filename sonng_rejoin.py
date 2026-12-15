@@ -1282,27 +1282,35 @@ def fix_pkg_permissions(pkg, target_path):
 
 def parse_server_target(raw_input, default_place_id=PS99_PLACE_ID):
     s = (raw_input or "").strip()
+    pid = str(default_place_id or PS99_PLACE_ID).strip()
+    if not pid.isdigit():
+        pid = PS99_PLACE_ID
+
     if not s:
-        return default_place_id, f"roblox://placeId={default_place_id}", f"Pet Sim 99 ({default_place_id})"
+        return pid, f"roblox://placeId={pid}", f"Pet Sim 99 ({pid})"
 
     if s.isdigit():
         return s, f"roblox://placeId={s}", f"PlaceID ({s})"
 
-    m_place = re.search(r"/games/(\d+)", s) or re.search(r"placeId=(\d+)", s, re.I)
-    place_id = m_place.group(1) if m_place else default_place_id
+    m_place = (
+        re.search(r"/games/(\d+)", s)
+        or re.search(r"[?&]placeId=(\d+)", s, re.I)
+        or re.search(r"placeId=(\d+)", s, re.I)
+    )
+    place_id = m_place.group(1) if m_place else pid
 
-    m_code = re.search(r"(?:privateServerLinkCode|linkCode)=([A-Za-z0-9_-]+)", s, re.I)
+    m_code = re.search(r"(?:privateServerLinkCode|linkCode)=([^&\s#]+)", s, re.I)
     if m_code:
-        code = m_code.group(1)
+        code = m_code.group(1).strip()
         return place_id, f"roblox://placeId={place_id}&linkCode={code}", f"VIP ({place_id})"
 
-    if "roblox.com/share" in s:
-        return place_id, s, "Share Server Link"
+    if "roblox.com/share" in s.lower():
+        return place_id, s, f"Share VIP ({place_id})"
 
-    if s.startswith("roblox://"):
+    if s.startswith(("roblox://", "robloxmobile://")):
         return place_id, s, s[:28]
 
-    return default_place_id, f"roblox://placeId={default_place_id}", f"Pet Sim 99 ({default_place_id})"
+    return place_id, f"roblox://placeId={place_id}", f"PlaceID ({place_id})"
 
 
 _CACHED_HW_MODEL = None
@@ -1431,10 +1439,12 @@ class LaunchCoordinator:
         with self._lock:
             return self._active_pkg is not None
 
-    def blocking_pkg(self, state, pids, now, boot_settle_sec, joined_wait_timeout_sec=180.0, pkg_map=None):
+    def blocking_pkg(self, state, pids, now, boot_settle_sec, joined_wait_timeout_sec=180.0, pkg_map=None, exclude_pkg=None):
         gate_sec = max(float(boot_settle_sec), self.boot_confirm_sec)
         max_wait = max(float(gate_sec), float(joined_wait_timeout_sec))
         for p, st in state.items():
+            if exclude_pkg and p == exclude_pkg:
+                continue
             if pkg_map is not None and not is_tab_enabled(pkg_map, p):
                 continue
             if not st.get("was_running"):
@@ -1929,9 +1939,10 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     last_autoexec_audit_at = now
     last_cache_drop_at = 0.0
 
-    def _gate_holder(pids_snapshot):
+    def _gate_holder(pids_snapshot, exclude_pkg=None):
         return coordinator.blocking_pkg(
-            state, pids_snapshot, time.time(), boot_settle_sec, joined_wait_timeout_sec, pkg_map=pkg_map
+            state, pids_snapshot, time.time(), boot_settle_sec, joined_wait_timeout_sec,
+            pkg_map=pkg_map, exclude_pkg=exclude_pkg
         )
 
     try:
@@ -2037,7 +2048,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 if pid:
                     _pp, cur_start = get_pkg_pid_starttime(p)
 
-                if force_kill_min > 0 and pid and not _gate_holder(pids) and (now - st["last_force_kill"]) >= (force_kill_min * 60):
+                if force_kill_min > 0 and pid and not _gate_holder(pids, exclude_pkg=p) and (now - st["last_force_kill"]) >= (force_kill_min * 60):
                     force_stop_package(p)
                     st["was_running"] = False
                     st["session_hb_seen"] = False
@@ -2119,7 +2130,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         st["status"] = f"Launch failed - Retry ({rem}s)..."
                         st["color"] = C_YELLOW
                     else:
-                        holder = tick_gate_block or _gate_holder(pids)
+                        holder = (tick_gate_block if tick_gate_block != p else None) or _gate_holder(pids, exclude_pkg=p)
                         if coordinator.any_launch_in_flight():
                             st["status"] = "Queue holding (launch in progress)..."
                             st["color"] = C_YELLOW
