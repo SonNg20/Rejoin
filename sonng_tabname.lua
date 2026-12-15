@@ -4,7 +4,7 @@ if getgenv then getgenv().__ONECLICK_TAB_OVERLAY = "SONNG_V2" end
 
 -- Khóa FPS ở mức 10
 if setfpscap then
-    pcall(setfpscap, 10)
+    pcall(setfpscap, 8)
 end
 
 task.spawn(function()
