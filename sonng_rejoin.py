@@ -25,6 +25,7 @@ import subprocess
 import traceback
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse, parse_qs, quote
 
 try:
     import ssl as _ssl_mod
@@ -134,6 +135,108 @@ _LOW_POP_CACHE = {}
 _LOW_POP_CACHE_LOCK = threading.Lock()
 _GITHUB_LUA_CACHE = {}
 _GITHUB_LUA_CACHE_LOCK = threading.Lock()
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _resolve_share_url_target(share_url, timeout=8):
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 13) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        )
+    }
+    if HAS_WORKING_SSL:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        req = urllib.request.Request(share_url, headers=headers, method="GET")
+        try:
+            resp = opener.open(req, timeout=timeout)
+            loc = resp.headers.get("Location") or resp.geturl() or ""
+            resp.close()
+            if loc and loc != share_url:
+                return loc
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location") or ""
+            if loc:
+                return loc
+        except Exception:
+            pass
+    else:
+        curl_bin = None
+        for cand in ("/data/data/com.termux/files/usr/bin/curl", "/system/bin/curl", "curl"):
+            if cand == "curl" or os.path.isfile(cand):
+                curl_bin = cand
+                break
+        if curl_bin:
+            rc, out, _ = run_cmd(
+                [curl_bin, "-sSI", "-k", "-m", str(timeout), "-A", headers["User-Agent"], share_url],
+                timeout=timeout + 2,
+            )
+            if rc == 0 and out:
+                for line in out.splitlines():
+                    if line.lower().startswith("location:"):
+                        loc = line.split(":", 1)[1].strip()
+                        if loc and loc != share_url:
+                            return loc
+    return share_url
+
+
+def normalize_vng_server_uri(raw_input, default_place_id=PS99_PLACE_ID, scheme="roblox"):
+    s = (raw_input or "").strip()
+    pid = str(default_place_id or PS99_PLACE_ID).strip()
+    if not pid.isdigit():
+        pid = PS99_PLACE_ID
+
+    if not s:
+        return pid, f"{scheme}://placeId={pid}", f"Pet Sim 99 ({pid})"
+
+    if "roblox.com/share" in s:
+        resolved = _resolve_share_url_target(s)
+        if resolved and resolved != s:
+            s = resolved
+
+    if s.isdigit():
+        return s, f"{scheme}://placeId={s}", f"PlaceID ({s})"
+
+    m_place = (
+        re.search(r"/games/(\d+)", s)
+        or re.search(r"[?&]placeId=(\d+)", s, re.I)
+        or re.search(r"placeId=(\d+)", s, re.I)
+    )
+    place_id = m_place.group(1) if m_place else pid
+
+    code = ""
+    try:
+        parsed = urlparse(s)
+        qs = parse_qs(parsed.query)
+        for k in ("privateServerLinkCode", "linkCode", "code"):
+            vals = qs.get(k) or qs.get(k.lower())
+            if vals and vals[0].strip():
+                code = vals[0].strip()
+                break
+    except Exception:
+        pass
+
+    if not code:
+        m_code = re.search(r"(?:privateServerLinkCode|linkCode)=([^&\s#]+)", s, re.I)
+        if m_code:
+            code = m_code.group(1).strip()
+
+    if code and "roblox.com/share" not in s:
+        enc_code = quote(code, safe="-_")
+        return place_id, f"{scheme}://placeId={place_id}&linkCode={enc_code}", f"VIP ({place_id})"
+
+    if "roblox.com/share" in s:
+        return place_id, s, "Share Server Link"
+
+    if s.startswith(("roblox://", "robloxmobile://")):
+        rest = s.split("://", 1)[1]
+        return place_id, f"{scheme}://{rest}", s[:28]
+
+    return place_id, f"{scheme}://placeId={place_id}", f"PlaceID ({place_id})"
 
 
 def _http_get_text(url, timeout=12):
@@ -1281,28 +1384,7 @@ def fix_pkg_permissions(pkg, target_path):
 
 
 def parse_server_target(raw_input, default_place_id=PS99_PLACE_ID):
-    s = (raw_input or "").strip()
-    if not s:
-        return default_place_id, f"roblox://placeId={default_place_id}", f"Pet Sim 99 ({default_place_id})"
-
-    if s.isdigit():
-        return s, f"roblox://placeId={s}", f"PlaceID ({s})"
-
-    m_place = re.search(r"/games/(\d+)", s) or re.search(r"placeId=(\d+)", s, re.I)
-    place_id = m_place.group(1) if m_place else default_place_id
-
-    m_code = re.search(r"(?:privateServerLinkCode|linkCode)=([A-Za-z0-9_-]+)", s, re.I)
-    if m_code:
-        code = m_code.group(1)
-        return place_id, f"roblox://placeId={place_id}&linkCode={code}", f"VIP ({place_id})"
-
-    if "roblox.com/share" in s:
-        return place_id, s, "Share Server Link"
-
-    if s.startswith("roblox://"):
-        return place_id, s, s[:28]
-
-    return default_place_id, f"roblox://placeId={default_place_id}", f"Pet Sim 99 ({default_place_id})"
+    return normalize_vng_server_uri(raw_input, default_place_id=default_place_id, scheme="roblox")
 
 
 _CACHED_HW_MODEL = None
@@ -1431,10 +1513,12 @@ class LaunchCoordinator:
         with self._lock:
             return self._active_pkg is not None
 
-    def blocking_pkg(self, state, pids, now, boot_settle_sec, joined_wait_timeout_sec=180.0, pkg_map=None):
+    def blocking_pkg(self, state, pids, now, boot_settle_sec, joined_wait_timeout_sec=180.0, pkg_map=None, exclude_pkg=None):
         gate_sec = max(float(boot_settle_sec), self.boot_confirm_sec)
         max_wait = max(float(gate_sec), float(joined_wait_timeout_sec))
         for p, st in state.items():
+            if exclude_pkg and p == exclude_pkg:
+                continue
             if pkg_map is not None and not is_tab_enabled(pkg_map, p):
                 continue
             if not st.get("was_running"):
@@ -1929,9 +2013,10 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     last_autoexec_audit_at = now
     last_cache_drop_at = 0.0
 
-    def _gate_holder(pids_snapshot):
+    def _gate_holder(pids_snapshot, exclude_pkg=None):
         return coordinator.blocking_pkg(
-            state, pids_snapshot, time.time(), boot_settle_sec, joined_wait_timeout_sec, pkg_map=pkg_map
+            state, pids_snapshot, time.time(), boot_settle_sec, joined_wait_timeout_sec,
+            pkg_map=pkg_map, exclude_pkg=exclude_pkg
         )
 
     try:
@@ -2037,7 +2122,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 if pid:
                     _pp, cur_start = get_pkg_pid_starttime(p)
 
-                if force_kill_min > 0 and pid and not _gate_holder(pids) and (now - st["last_force_kill"]) >= (force_kill_min * 60):
+                if force_kill_min > 0 and pid and not _gate_holder(pids, exclude_pkg=p) and (now - st["last_force_kill"]) >= (force_kill_min * 60):
                     force_stop_package(p)
                     st["was_running"] = False
                     st["session_hb_seen"] = False
@@ -2119,7 +2204,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         st["status"] = f"Launch failed - Retry ({rem}s)..."
                         st["color"] = C_YELLOW
                     else:
-                        holder = tick_gate_block or _gate_holder(pids)
+                        holder = (tick_gate_block if tick_gate_block != p else None) or _gate_holder(pids, exclude_pkg=p)
                         if coordinator.any_launch_in_flight():
                             st["status"] = "Queue holding (launch in progress)..."
                             st["color"] = C_YELLOW
