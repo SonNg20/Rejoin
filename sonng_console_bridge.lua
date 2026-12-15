@@ -1,3 +1,4 @@
+wait(10)
 -- Managed by SONNG REJOIN v4.9: 100% Local File-System Heartbeat Bridge (Zero Network Upload)
 local BRIDGE_VER = 16
 if getgenv and getgenv().__SONNG_CONSOLE_BRIDGE_VER == BRIDGE_VER then return end
