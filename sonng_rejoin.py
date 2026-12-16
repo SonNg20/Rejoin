@@ -100,7 +100,7 @@ DEFAULT_CONFIG = {
     "auto_sync_packages": True,
     "ram_pause_threshold": 90.0,
     "ram_kill_threshold": 96.0,
-    "heartbeat_timeout_sec": 105,
+    "heartbeat_timeout_sec": 180,
     "auto_deploy_lua": True,
     "mask_usernames": True,
     "blocked_accounts": [],
@@ -1439,11 +1439,25 @@ class LaunchCoordinator:
         with self._lock:
             return self._active_pkg is not None
 
-    def blocking_pkg(self, state, pids, now, boot_settle_sec, joined_wait_timeout_sec=180.0, pkg_map=None, exclude_pkg=None):
+    def blocking_pkg(
+        self,
+        state,
+        pids,
+        now,
+        boot_settle_sec,
+        joined_wait_timeout_sec=180.0,
+        pkg_map=None,
+        exclude_pkg=None,
+        pkg_order=None,
+    ):
         gate_sec = max(float(boot_settle_sec), self.boot_confirm_sec)
         max_wait = max(float(gate_sec), float(joined_wait_timeout_sec))
-        for p, st in state.items():
+        ordered_keys = pkg_order if pkg_order else list(state.keys())
+        for p in ordered_keys:
             if exclude_pkg and p == exclude_pkg:
+                break
+            st = state.get(p)
+            if not st:
                 continue
             if pkg_map is not None and not is_tab_enabled(pkg_map, p):
                 continue
@@ -1920,7 +1934,7 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     boot_grace_sec = max(60, int(cfg.get("boot_grace_sec", 130)))
     boot_settle_sec = max(25, int(cfg.get("boot_settle_sec", 50)))
     crash_cooldown_sec = max(10, int(cfg.get("crash_cooldown_sec", 18)))
-    hb_timeout = max(55, int(cfg.get("heartbeat_timeout_sec", 105)))
+    hb_timeout = max(120, int(cfg.get("heartbeat_timeout_sec", 180)))
     loop_sleep = max(3, int(cfg.get("loop_interval_sec", 5)))
     sync_interval = max(10, int(cfg.get("sync_interval_sec", 15)))
     autoexec_audit_sec = max(8, int(cfg.get("autoexec_audit_sec", 12)))
@@ -1938,11 +1952,13 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
     last_sync_at = now
     last_autoexec_audit_at = now
     last_cache_drop_at = 0.0
+    last_global_restart_at = 0.0
+    global_restart_gap_sec = 30.0
 
     def _gate_holder(pids_snapshot, exclude_pkg=None):
         return coordinator.blocking_pkg(
             state, pids_snapshot, time.time(), boot_settle_sec, joined_wait_timeout_sec,
-            pkg_map=pkg_map, exclude_pkg=exclude_pkg
+            pkg_map=pkg_map, exclude_pkg=exclude_pkg, pkg_order=pkg_list
         )
 
     try:
@@ -2048,7 +2064,14 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                 if pid:
                     _pp, cur_start = get_pkg_pid_starttime(p)
 
-                if force_kill_min > 0 and pid and not _gate_holder(pids, exclude_pkg=p) and (now - st["last_force_kill"]) >= (force_kill_min * 60):
+                if (
+                    force_kill_min > 0
+                    and pid
+                    and not _gate_holder(pids, exclude_pkg=p)
+                    and (now - last_global_restart_at) >= global_restart_gap_sec
+                    and (now - st["last_force_kill"]) >= (force_kill_min * 60)
+                ):
+                    last_global_restart_at = now
                     force_stop_package(p)
                     st["was_running"] = False
                     st["session_hb_seen"] = False
@@ -2251,6 +2274,11 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         ecode = str(hb.get("error_code") or "Disconnect")
                         st["session_world_ready"] = False
                         st["joined_at"] = 0.0
+                        if (now - last_global_restart_at) < global_restart_gap_sec:
+                            st["status"] = f"Disc ({ecode}) - Holding..."
+                            st["color"] = C_YELLOW
+                            continue
+                        last_global_restart_at = now
                         if ecode in ("267", "273") and cfg.get("change_accounts"):
                             new_ck = pull_next_unused_cookie(cfg)
                             if new_ck:
@@ -2294,6 +2322,11 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                     st["session_world_ready"] = False
                     st["joined_at"] = 0.0
                     if st["session_hb_seen"] and hb_age > hb_timeout:
+                        if (now - last_global_restart_at) < global_restart_gap_sec:
+                            st["status"] = f"HB delayed ({int(hb_age)}s) - Holding..."
+                            st["color"] = C_YELLOW
+                            continue
+                        last_global_restart_at = now
                         add_log(f"[Freeze] {p} heartbeat froze > {hb_timeout}s -> restarting cleanly.")
                         force_stop_package(p)
                         st["was_running"] = False
@@ -2308,6 +2341,11 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
                         st["color"] = C_YELLOW
                         tick_gate_block = p
                     elif strict_joined_gate and uptime >= joined_wait_timeout_sec and not st["stuck_restarted"]:
+                        if (now - last_global_restart_at) < global_restart_gap_sec:
+                            st["status"] = "Gate timeout - Holding..."
+                            st["color"] = C_YELLOW
+                            continue
+                        last_global_restart_at = now
                         st["stuck_restarted"] = True
                         if cfg.get("auto_deploy_lua", True):
                             verify_and_repair_autoexecute([p], force_rewrite=True, cfg=cfg, force_download=True)
@@ -2333,6 +2371,11 @@ def run_auto_rejoin(cfg, pkg_map, bypass=False):
 
                         st["timeout_strikes"] += 1
                         if st["timeout_strikes"] == 1:
+                            if (now - last_global_restart_at) < global_restart_gap_sec:
+                                st["status"] = "UI timeout - Holding..."
+                                st["color"] = C_YELLOW
+                                continue
+                            last_global_restart_at = now
                             ident = uid if uid else p
                             add_log(f"Executor did not load within {check_ui_time}s for {ident} -> re-imported Lua & restarting once.")
                             force_stop_package(p)
