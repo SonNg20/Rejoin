@@ -1561,107 +1561,151 @@ def force_stop_package(pkg):
 # ==============================================================================
 # COOKIE INJECTION / EXPORT / FIX
 # ==============================================================================
+def _clean_roblosecurity(raw_val):
+    s = (raw_val or "").strip().strip('"').strip("'")
+    if not s:
+        return ""
+    if "|" in s and "_|WARNING:" in s:
+        s = s[s.index("_|WARNING:"):]
+    elif "|" in s and not s.startswith("_|WARNING:"):
+        parts = [p.strip() for p in s.split("|") if p.strip()]
+        for p in reversed(parts):
+            if len(p) > 40:
+                s = p
+                break
+    if "_|WARNING:" in s:
+        s = s[s.index("_|WARNING:"):]
+    return re.sub(r"\s+", "", s)
+
+
+def _write_cookie_sqlite_file(pkg, db_path, cookie_val):
+    db_dir = os.path.dirname(db_path)
+    os.makedirs(db_dir, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='cookies'")
+    if not cur.fetchone():
+        cur.execute("""
+            CREATE TABLE cookies(
+                creation_utc INTEGER NOT NULL,
+                host_key TEXT NOT NULL,
+                top_frame_site_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                value TEXT NOT NULL,
+                encrypted_value BLOB NOT NULL,
+                path TEXT NOT NULL,
+                expires_utc INTEGER NOT NULL,
+                is_secure INTEGER NOT NULL,
+                is_httponly INTEGER NOT NULL,
+                last_access_utc INTEGER NOT NULL,
+                has_expires INTEGER NOT NULL,
+                is_persistent INTEGER NOT NULL,
+                priority INTEGER NOT NULL,
+                samesite INTEGER NOT NULL,
+                source_scheme INTEGER NOT NULL,
+                source_port INTEGER NOT NULL,
+                last_update_utc INTEGER NOT NULL
+            )
+        """)
+    cur.execute("DELETE FROM cookies WHERE name='.ROBLOSECURITY' AND host_key LIKE '%roblox.com%'")
+    now_webkit = int((time.time() + 11644473600) * 1000000)
+    exp_webkit = now_webkit + (365 * 24 * 3600 * 1000000)
+
+    cur.execute("PRAGMA table_info(cookies)")
+    cols = [row[1] for row in cur.fetchall()]
+    row_data = {
+        "creation_utc": now_webkit,
+        "host_key": ".roblox.com",
+        "top_frame_site_key": "",
+        "name": ".ROBLOSECURITY",
+        "value": cookie_val,
+        "encrypted_value": b"",
+        "path": "/",
+        "expires_utc": exp_webkit,
+        "is_secure": 1,
+        "is_httponly": 1,
+        "last_access_utc": now_webkit,
+        "has_expires": 1,
+        "is_persistent": 1,
+        "priority": 1,
+        "samesite": 0,
+        "source_scheme": 2,
+        "source_port": 443,
+        "last_update_utc": now_webkit,
+        "source_type": 0,
+        "has_cross_site_ancestor": 0,
+    }
+    use_cols = [c for c in cols if c in row_data]
+    placeholders = ",".join(["?"] * len(use_cols))
+    sql = f"INSERT INTO cookies ({','.join(use_cols)}) VALUES ({placeholders})"
+    cur.execute(sql, [row_data[c] for c in use_cols])
+    conn.commit()
+    conn.close()
+
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        p_file = db_path + suffix
+        if os.path.exists(p_file):
+            fix_pkg_permissions(pkg, p_file)
+
+
+def _cookie_db_candidates(pkg):
+    base = get_pkg_data_dir(pkg)
+    return [
+        f"{base}/app_webview/Default/Cookies",
+        f"{base}/app_webview/Default/Network/Cookies",
+    ]
+
+
 def inject_cookie_to_package(pkg, cookie_val):
-    cookie_val = cookie_val.strip()
-    if not cookie_val:
-        return False, "Empty cookie"
+    clean_ck = _clean_roblosecurity(cookie_val)
+    if not clean_ck:
+        return False, "Empty or invalid cookie"
     force_stop_package(pkg)
-    time.sleep(0.4)
+    wait_pkg_fully_dead(pkg, 5.0)
 
-    db_dir = f"{get_pkg_data_dir(pkg)}/app_webview/Default"
-    db_path = os.path.join(db_dir, "Cookies")
-    try:
-        os.makedirs(db_dir, exist_ok=True)
-        conn = sqlite3.connect(db_path)
-        cur = conn.cursor()
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='cookies'")
-        if not cur.fetchone():
-            cur.execute("""
-                CREATE TABLE cookies(
-                    creation_utc INTEGER NOT NULL,
-                    host_key TEXT NOT NULL,
-                    top_frame_site_key TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    value TEXT NOT NULL,
-                    encrypted_value BLOB NOT NULL,
-                    path TEXT NOT NULL,
-                    expires_utc INTEGER NOT NULL,
-                    is_secure INTEGER NOT NULL,
-                    is_httponly INTEGER NOT NULL,
-                    last_access_utc INTEGER NOT NULL,
-                    has_expires INTEGER NOT NULL,
-                    is_persistent INTEGER NOT NULL,
-                    priority INTEGER NOT NULL,
-                    samesite INTEGER NOT NULL,
-                    source_scheme INTEGER NOT NULL,
-                    source_port INTEGER NOT NULL,
-                    last_update_utc INTEGER NOT NULL
-                )
-            """)
-        cur.execute("DELETE FROM cookies WHERE name='.ROBLOSECURITY' AND host_key LIKE '%roblox.com%'")
-        now_webkit = int((time.time() + 11644473600) * 1000000)
-        exp_webkit = now_webkit + (365 * 24 * 3600 * 1000000)
+    targets = _cookie_db_candidates(pkg)
+    write_paths = [targets[0]]
+    if os.path.isdir(os.path.dirname(targets[1])):
+        write_paths.append(targets[1])
 
-        cur.execute("PRAGMA table_info(cookies)")
-        cols = [row[1] for row in cur.fetchall()]
-        row_data = {
-            "creation_utc": now_webkit,
-            "host_key": ".roblox.com",
-            "top_frame_site_key": "",
-            "name": ".ROBLOSECURITY",
-            "value": cookie_val,
-            "encrypted_value": b"",
-            "path": "/",
-            "expires_utc": exp_webkit,
-            "is_secure": 1,
-            "is_httponly": 1,
-            "last_access_utc": now_webkit,
-            "has_expires": 1,
-            "is_persistent": 1,
-            "priority": 1,
-            "samesite": 0,
-            "source_scheme": 2,
-            "source_port": 443,
-            "last_update_utc": now_webkit,
-            "source_type": 0,
-            "has_cross_site_ancestor": 0,
-        }
-        use_cols = [c for c in cols if c in row_data]
-        placeholders = ",".join(["?"] * len(use_cols))
-        sql = f"INSERT INTO cookies ({','.join(use_cols)}) VALUES ({placeholders})"
-        cur.execute(sql, [row_data[c] for c in use_cols])
-        conn.commit()
-        conn.close()
+    written = 0
+    last_err = ""
+    for db_path in write_paths:
+        try:
+            _write_cookie_sqlite_file(pkg, db_path, clean_ck)
+            written += 1
+        except Exception as e:
+            last_err = str(e)
 
-        fix_pkg_permissions(pkg, db_path)
-        if os.path.exists(db_path + "-journal"):
-            fix_pkg_permissions(pkg, db_path + "-journal")
-        return True, "Injected successfully"
-    except Exception as e:
-        return False, str(e)
+    if written > 0:
+        return True, f"Injected successfully ({written} DB)"
+    return False, last_err or "Failed to inject cookie"
 
 
 def read_cookie_from_package(pkg):
-    db_path = f"{get_pkg_data_dir(pkg)}/app_webview/Default/Cookies"
-    if not os.path.exists(db_path):
-        return ""
-    tmp_db = os.path.join(BASE_DIR, f"tmp_{pkg}.db")
-    try:
-        shutil.copy2(db_path, tmp_db)
-        conn = sqlite3.connect(tmp_db)
-        cur = conn.cursor()
-        cur.execute("SELECT value FROM cookies WHERE name='.ROBLOSECURITY' AND host_key LIKE '%roblox.com%' LIMIT 1")
-        row = cur.fetchone()
-        conn.close()
-        os.remove(tmp_db)
-        return row[0] if row and row[0] else ""
-    except Exception:
-        if os.path.exists(tmp_db):
-            try:
+    for db_path in _cookie_db_candidates(pkg):
+        if not os.path.exists(db_path):
+            continue
+        tmp_db = os.path.join(BASE_DIR, f"tmp_{pkg}_{os.path.basename(os.path.dirname(db_path))}.db")
+        try:
+            shutil.copy2(db_path, tmp_db)
+            conn = sqlite3.connect(tmp_db)
+            cur = conn.cursor()
+            cur.execute("SELECT value FROM cookies WHERE name='.ROBLOSECURITY' AND host_key LIKE '%roblox.com%' LIMIT 1")
+            row = cur.fetchone()
+            conn.close()
+            if os.path.exists(tmp_db):
                 os.remove(tmp_db)
-            except Exception:
-                pass
-        return ""
+            val = _clean_roblosecurity(row[0]) if row and row[0] else ""
+            if val:
+                return val
+        except Exception:
+            if os.path.exists(tmp_db):
+                try:
+                    os.remove(tmp_db)
+                except Exception:
+                    pass
+    return ""
 
 
 def pull_next_unused_cookie(cfg):
@@ -1672,9 +1716,9 @@ def pull_next_unused_cookie(cfg):
     try:
         with open(pool_file, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
-                ck = line.strip()
-                if "_|WARNING:" in ck:
-                    ck = ck[ck.index("_|WARNING:"):]
+                if line.strip().startswith("#"):
+                    continue
+                ck = _clean_roblosecurity(line)
                 if ck and ck not in used:
                     used.add(ck)
                     cfg["used_cookies"] = list(used)
@@ -1683,6 +1727,18 @@ def pull_next_unused_cookie(cfg):
     except Exception:
         pass
     return ""
+
+
+def _ensure_cookie_input_file():
+    ensure_dirs()
+    input_file = os.path.join(BASE_DIR, "cookies_input.txt")
+    if not os.path.exists(input_file):
+        try:
+            with open(input_file, "w", encoding="utf-8") as f:
+                f.write("# Dan moi cookie .ROBLOSECURITY tren 1 dong, sau do luu file va chon [F] trong menu\n")
+        except Exception:
+            pass
+    return input_file
 
 
 # ==============================================================================
@@ -2613,29 +2669,46 @@ def option_login_cookie(cfg):
         input("Press Enter to return...")
         return
 
+    cookie_file = _ensure_cookie_input_file()
+    print(f"\n{C_YELLOW}[i] File dan cookie da san sang: {C_WHITE}{cookie_file}{C_RESET}")
+    print(f"{C_DIM}    Mo file tren de dan cookie (moi dong 1 cookie), luu lai roi chon [F].{C_RESET}")
+
     print(f"\n{C_CYAN}Available Packages:{C_RESET}")
     for i, p in enumerate(pkgs, 1):
         print(f"  {C_PURPLE}[{i}]{C_RESET} {p}")
-    print(f"  {C_PURPLE}[B]{C_RESET} Bulk import from {COOKIES_POOL_PATH} (1 cookie per tab)")
+    print(f"  {C_PURPLE}[F]{C_RESET} Import from {cookie_file} (1 cookie per tab)")
+    if os.path.exists(COOKIES_POOL_PATH):
+        print(f"  {C_PURPLE}[B]{C_RESET} Bulk import from {COOKIES_POOL_PATH}")
 
-    choice = input(f"\n{C_WHITE}Choose package number or 'B': {C_RESET}").strip().upper()
-    if choice == "B":
-        if not os.path.exists(COOKIES_POOL_PATH):
-            print(f"{C_RED}[✗] File not found: {COOKIES_POOL_PATH}{C_RESET}")
+    choice = input(f"\n{C_WHITE}Choose package number, 'F', or 'B': {C_RESET}").strip().upper()
+    if choice in ("F", "B"):
+        src_pool = cookie_file if choice == "F" else COOKIES_POOL_PATH
+        if not os.path.exists(src_pool):
+            print(f"{C_RED}[✗] File not found: {src_pool}{C_RESET}")
             input("Press Enter to return...")
             return
-        with open(COOKIES_POOL_PATH, "r", encoding="utf-8", errors="ignore") as f:
-            lines = [ln.strip() for ln in f if ln.strip()]
+        with open(src_pool, "r", encoding="utf-8", errors="ignore") as f:
+            lines = [
+                ln.strip() for ln in f
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+        if not lines:
+            print(f"{C_YELLOW}[!] Chua co cookie nao trong {src_pool}. Hay dan cookie vao file roi thu lai.{C_RESET}")
+            input("Press Enter to return...")
+            return
         for p, ck in zip(pkgs, lines):
-            if "_|WARNING:" in ck:
-                ck = ck[ck.index("_|WARNING:"):]
             ok, msg = inject_cookie_to_package(p, ck)
             print(f"  {p}: {C_GREEN if ok else C_RED}{msg}{C_RESET}")
     elif choice.isdigit() and 1 <= int(choice) <= len(pkgs):
         target_pkg = pkgs[int(choice) - 1]
-        ck = input(f"{C_WHITE}Paste .ROBLOSECURITY cookie: {C_RESET}").strip()
-        if "_|WARNING:" in ck:
-            ck = ck[ck.index("_|WARNING:"):]
+        ck = input(f"{C_WHITE}Paste .ROBLOSECURITY cookie (or Enter to read line 1 of cookies_input.txt): {C_RESET}").strip()
+        if not ck and os.path.exists(cookie_file):
+            with open(cookie_file, "r", encoding="utf-8", errors="ignore") as f:
+                file_lines = [
+                    ln.strip() for ln in f
+                    if ln.strip() and not ln.strip().startswith("#")
+                ]
+            ck = file_lines[0] if file_lines else ""
         ok, msg = inject_cookie_to_package(target_pkg, ck)
         print(f"  {target_pkg}: {C_GREEN if ok else C_RED}{msg}{C_RESET}")
     else:
@@ -2655,7 +2728,13 @@ def option_logout_roblox(cfg):
     ]
     for p in targets:
         force_stop_package(p)
-        for rel in ["app_webview/Default/Cookies", "app_webview/Default/Cookies-journal", "app_webview/Default/Local Storage"]:
+        for rel in [
+            "app_webview/Default/Cookies",
+            "app_webview/Default/Cookies-journal",
+            "app_webview/Default/Network/Cookies",
+            "app_webview/Default/Network/Cookies-journal",
+            "app_webview/Default/Local Storage",
+        ]:
             fp = f"{get_pkg_data_dir(p)}/{rel}"
             try:
                 if os.path.isdir(fp):
@@ -2690,19 +2769,24 @@ def option_fix_login_cookie(cfg):
         pkgs[int(x) - 1] for x in dst_s.split(",")
         if x.strip().isdigit() and 1 <= int(x.strip()) <= len(pkgs) and pkgs[int(x) - 1] != src_pkg
     ]
-    src_db = f"{get_pkg_data_dir(src_pkg)}/app_webview/Default/Cookies"
-    if not os.path.exists(src_db):
+    src_db = ""
+    for cand in _cookie_db_candidates(src_pkg):
+        if os.path.exists(cand):
+            src_db = cand
+            break
+    if not src_db:
         print(f"{C_RED}[✗] Source package has no Cookies file!{C_RESET}")
         input("Press Enter to return...")
         return
 
     for dst_pkg in targets:
         force_stop_package(dst_pkg)
-        dst_dir = f"{get_pkg_data_dir(dst_pkg)}/app_webview/Default"
-        os.makedirs(dst_dir, exist_ok=True)
-        dst_db = os.path.join(dst_dir, "Cookies")
-        shutil.copy2(src_db, dst_db)
-        fix_pkg_permissions(dst_pkg, dst_db)
+        for dst_db in _cookie_db_candidates(dst_pkg):
+            dst_dir = os.path.dirname(dst_db)
+            if dst_db.endswith("Default/Cookies") or os.path.isdir(dst_dir):
+                os.makedirs(dst_dir, exist_ok=True)
+                shutil.copy2(src_db, dst_db)
+                fix_pkg_permissions(dst_pkg, dst_db)
         print(f"  {C_GREEN}[✓] Copied login cookie & fixed UID permissions -> {dst_pkg}{C_RESET}")
     input("Press Enter to return...")
 
