@@ -1,6 +1,6 @@
--- Integrated Leaderboard HUD + Hard FPS Lock (Navy/Blue Style)
-if getgenv and getgenv().__ONECLICK_TAB_OVERLAY == "LB_FPS_V1" then return end
-if getgenv then getgenv().__ONECLICK_TAB_OVERLAY = "LB_FPS_V1" end
+-- Integrated Leaderboard HUD (Top 2-3 Newest RNG Event Boards) + Hard FPS Lock
+if getgenv and getgenv().__ONECLICK_TAB_OVERLAY == "LB_FPS_RNG_V2" then return end
+if getgenv then getgenv().__ONECLICK_TAB_OVERLAY = "LB_FPS_RNG_V2" end
 
 if not game:IsLoaded() then
     pcall(function()
@@ -44,9 +44,24 @@ local TARGET_FPS = tonumber(userCfg.TargetFPS) or 8
 local FRAME_TIME = 1 / TARGET_FPS
 
 local CONFIG = {
-    MAX_BOARDS_DISPLAY = tonumber(userCfg.MaxBoardsDisplay) or 2,
+    MAX_BOARDS_DISPLAY = math.clamp(tonumber(userCfg.MaxBoardsDisplay) or 3, 1, 3),
     PREFERRED_KEYWORDS = ParseStringList(userCfg.PreferredKeyword or userCfg.PREFERRED_KEYWORDS),
+    STRICT_TARGET_ONLY = (userCfg.StrictRngOnly ~= false), -- Mặc định chỉ lấy BXH RNG
 }
+
+if #CONFIG.PREFERRED_KEYWORDS == 0 then
+    CONFIG.PREFERRED_KEYWORDS = {
+        "rng",
+        "dice",
+        "roll",
+        "lucky",
+        "aura",
+        "p2",
+        "part2",
+        "rng2",
+        "rngp2",
+    }
+end
 
 local EXCLUDED_BOARDS = {
     RAP = true,
@@ -84,7 +99,7 @@ end
 applyHardCap(TARGET_FPS)
 
 task.spawn(function()
-    while getgenv and getgenv().__ONECLICK_TAB_OVERLAY == "LB_FPS_V1" do
+    while getgenv and getgenv().__ONECLICK_TAB_OVERLAY == "LB_FPS_RNG_V2" do
         applyHardCap(TARGET_FPS)
         task.wait(5)
     end
@@ -197,7 +212,7 @@ local function SafeRequire(parent, ...)
     return ok and mod or nil
 end
 
--- ==================== QUÉT ĐA BXH HIỆN TẠI (PS99 + PSX) ====================
+-- ==================== QUÉT 2-3 BXH RNG EVENT MỚI NHẤT ====================
 local LeaderboardCmds = nil
 local boardMetaCache = {}
 local boardContestFlag = {}
@@ -340,7 +355,7 @@ local function GetBoardTimestamps(meta, state)
     local startTs, endTs = 0, 0
     local function Scan(tbl)
         if type(tbl) ~= "table" then return end
-        local s = tonumber(tbl.StartTime or tbl.StartTimestamp or tbl.StartsAt)
+        local s = tonumber(tbl.StartTime or tbl.StartTimestamp or tbl.StartsAt or tbl.CreatedAt)
         if s and s > 1000000000 and s > startTs then
             startTs = s
         end
@@ -412,49 +427,59 @@ local function GetAllActiveBoards()
         local rank, score, rawState = QueryBoard(boardId)
 
         if not IsBoardExpiredOrInactive(boardId, meta, rawState) then
-            local hasActivity = (rank ~= nil) or (score > 0)
-            local startTs, endTs = GetBoardTimestamps(meta, rawState)
-            local isTimedActive = (endTs > nowUnix)
-            local isContest = boardContestFlag[boardId] or (type(meta) == "table" and meta.Rewards ~= nil)
-
-            local priority = 1
-            if isTimedActive then
-                priority = priority + 6
-            elseif isContest then
-                priority = priority + 4
-            end
-
-            if hasActivity then
-                priority = priority + 2
-            end
-
             local idLower = string.lower(boardId)
+            local matchedKeyword = false
             for _, kw in ipairs(CONFIG.PREFERRED_KEYWORDS) do
                 if kw ~= "" and string.find(idLower, string.lower(kw), 1, true) then
-                    priority = priority + 10
+                    matchedKeyword = true
                     break
                 end
             end
 
-            table.insert(validBoards, {
-                boardId = boardId,
-                rank = rank,
-                score = score,
-                priority = priority,
-                startTs = startTs,
-                order = idx,
-            })
+            -- Bỏ qua nếu không khớp từ khóa RNG (khi bật STRICT_TARGET_ONLY)
+            if not (CONFIG.STRICT_TARGET_ONLY and not matchedKeyword) then
+                local startTs, endTs = GetBoardTimestamps(meta, rawState)
+                local isTimedActive = (endTs > nowUnix)
+                local isContest = boardContestFlag[boardId] or (type(meta) == "table" and meta.Rewards ~= nil)
+                local hasActivity = (rank ~= nil) or (score > 0)
+
+                table.insert(validBoards, {
+                    boardId = boardId,
+                    rank = rank,
+                    score = score,
+                    matchedKeyword = matchedKeyword,
+                    isTimedActive = isTimedActive,
+                    isContest = isContest,
+                    hasActivity = hasActivity,
+                    startTs = startTs,
+                    endTs = endTs,
+                    order = idx,
+                })
+            end
         end
     end
 
+    -- Ưu tiên sắp xếp: RNG -> Đang có thời gian đếm ngược -> Thời gian bắt đầu MỚI NHẤT -> Có điểm/rank -> Thứ tự xuất hiện sau cùng
     table.sort(validBoards, function(a, b)
-        if a.priority ~= b.priority then
-            return a.priority > b.priority
+        if a.matchedKeyword ~= b.matchedKeyword then
+            return a.matchedKeyword
+        end
+        if a.isTimedActive ~= b.isTimedActive then
+            return a.isTimedActive
         end
         if a.startTs ~= b.startTs then
             return a.startTs > b.startTs
         end
-        return a.order < b.order
+        if a.endTs ~= b.endTs then
+            return a.endTs > b.endTs
+        end
+        if a.isContest ~= b.isContest then
+            return a.isContest
+        end
+        if a.hasActivity ~= b.hasActivity then
+            return a.hasActivity
+        end
+        return a.order > b.order
     end)
 
     local finalBoards = {}
@@ -467,7 +492,7 @@ local function GetAllActiveBoards()
 
     if #finalBoards == 0 then
         table.insert(finalBoards, {
-            boardId = "None",
+            boardId = "None (RNG)",
             rank = nil,
             score = 0,
         })
@@ -476,7 +501,7 @@ local function GetAllActiveBoards()
     return finalBoards
 end
 
--- ==================== GIAO DIỆN GỘP: TÊN + FPS + BXH ====================
+-- ==================== GIAO DIỆN GỘP: TÊN + FPS + 2-3 BXH RNG ====================
 local function MakeDraggable(frame)
     local dragging = false
     local activeInput = nil
@@ -531,7 +556,9 @@ local function CreateIntegratedHud()
     end
 
     local lp = GetLocalPlayer()
-    local W, H = 230, 82
+    local W = 235
+    local BASE_H = 26
+    local ROW_H = 28
 
     local sg = Instance.new("ScreenGui")
     sg.Name = GUI_NAME
@@ -553,10 +580,9 @@ local function CreateIntegratedHud()
         end)
     end
 
-    -- Khung chính theo style tối giản của OneClickTabLabel
     local frame = Instance.new("Frame")
     frame.Name = "AccountName"
-    frame.Size = UDim2.new(0, W, 0, H)
+    frame.Size = UDim2.new(0, W, 0, BASE_H + ROW_H * 2)
     frame.Position = UDim2.new(0.5, -(W / 2), 0, 2)
     frame.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
     frame.BackgroundTransparency = 0.15
@@ -575,7 +601,6 @@ local function CreateIntegratedHud()
     stroke.Transparency = 0.45
     stroke.Parent = frame
 
-    -- Dòng tiêu đề: TênAcc | FPS: --
     local headerLabel = Instance.new("TextLabel")
     headerLabel.Name = "Header"
     headerLabel.Size = UDim2.new(1, -12, 0, 18)
@@ -590,7 +615,6 @@ local function CreateIntegratedHud()
     headerLabel.ZIndex = 999999
     headerLabel.Parent = frame
 
-    -- Nội dung BXH
     local body = Instance.new("TextLabel")
     body.Name = "LeaderboardBody"
     body.Size = UDim2.new(1, -12, 1, -24)
@@ -604,7 +628,7 @@ local function CreateIntegratedHud()
     body.TextXAlignment = Enum.TextXAlignment.Center
     body.TextYAlignment = Enum.TextYAlignment.Top
     body.TextWrapped = true
-    body.Text = "Đang quét BXH..."
+    body.Text = "Đang quét BXH RNG..."
     body.ZIndex = 999999
     body.Parent = frame
 
@@ -619,7 +643,7 @@ local function CreateIntegratedHud()
     local function UpdateHudDeltas(boards)
         for _, b in ipairs(boards) do
             local id = b.boardId
-            if id and id ~= "None" then
+            if id and id ~= "None (RNG)" then
                 local st = hudTracker[id]
                 if not st then
                     st = {
@@ -671,6 +695,9 @@ local function CreateIntegratedHud()
             cachedBoards = GetAllActiveBoards()
             UpdateHudDeltas(cachedBoards)
         end
+
+        local count = math.max(#cachedBoards, 1)
+        frame.Size = UDim2.new(0, W, 0, BASE_H + (count * ROW_H))
 
         local lines = {}
         for _, b in ipairs(cachedBoards) do
