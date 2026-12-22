@@ -108,9 +108,9 @@ local function isCurrentRun()
 end
 
 local DISABLE_3D_RENDER = true
-local TARGET_FPS_CAP = 8
+local TARGET_FPS_CAP = 10
 -- Dynamic FPS: full cap while booting / Delta key / teleport settle, idle cap once the tab is steady in-game
-local IDLE_FPS_CAP = 5
+local IDLE_FPS_CAP = 8
 local GOVERNOR_BOOT_CLOCK = os.clock()
 local fpsBoostUntil = GOVERNOR_BOOT_CLOCK + 150
 
