@@ -2,7 +2,7 @@
 if getgenv and getgenv().__ONECLICK_TAB_OVERLAY == "SONNG_V3" then return end
 if getgenv then getgenv().__ONECLICK_TAB_OVERLAY = "SONNG_V3" end
 
-local TARGET_FPS = 6
+local TARGET_FPS = 8
 local FRAME_TIME = 1 / TARGET_FPS
 
 -- Lớp 1: Ép FFlag nội bộ + gọi đa biến thể hàm setfpscap
